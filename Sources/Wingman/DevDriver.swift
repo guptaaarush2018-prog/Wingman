@@ -151,6 +151,9 @@ import WingmanCore
         let png = NSBitmapImageRep(data: img.tiffRepresentation!)!.representation(using: .png, properties: [:])!
         await ask("picture", screen + "The picture shows the window. REQUEST: click the red box", png: png.base64EncodedString())
         d.log("context \(d.brain.warm(.sonnet)?.contextTokens ?? 0) tokens")
+        d.clearContext()
+        await ask("after clearing", screen + "REQUEST: make a new document")
+        d.log("context \(d.brain.warm(.sonnet)?.contextTokens ?? 0) tokens")
     }
 }
 

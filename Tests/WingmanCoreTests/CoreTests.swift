@@ -70,18 +70,18 @@ final class FakeBrain: Brain, @unchecked Sendable {
     init(_ r: [String]) { replies = r }
     func ask(_ text: String, model: Model, pngBase64: String?) -> AsyncThrowingStream<String, Error> {
         asked.append(text); models.append(model)
-        let r = replies.isEmpty ? #"{"a":"done"}"# : replies.removeFirst()
+        let r = replies.isEmpty ? #"{"a":"done","text":"ok"}"# : replies.removeFirst()
         return AsyncThrowingStream { c in r.forEach { c.yield(String($0)) }; c.finish() }
     }
     func interrupt() { interrupts += 1 }
 }
-final class Log: @unchecked Sendable { var asks: [String] = []; var ended: [String] = [] }
+final class Log: @unchecked Sendable { var asks: [String] = []; var ended: [String] = []; var answer = Answer.yes }
 
 private func go(_ request: String, _ hands: FakeHands, _ brain: FakeBrain, control: RunControl = RunControl(),
                 yes: Bool = true, onAsk: @escaping () -> Void = {}) async -> Log {
     let log = Log()
     let r = Runner(hands: hands, brain: brain, apps: { ["notes": "Notes"] },
-                   confirm: { log.asks.append($0); onAsk(); return yes }, question: { _ in "blue" },
+                   confirm: { q, _ in log.asks.append(q); onAsk(); return yes ? .yes : .no }, question: { _ in "blue" },
                    emit: { e in
                        switch e { case .stopped: log.ended.append("stopped"); case .finished(let t): log.ended.append("finished \(t ?? "")")
                        case .failed(let t): log.ended.append("failed \(t)"); default: break } })
@@ -149,6 +149,36 @@ private let send: (Action) -> GateContext = { _ in GateContext(app: "Mail", bund
         _ = await go("do the thing", h, b)
         #expect(b.models == [.sonnet, .opus])
     }
+    @Test func opusCannotHandOverIntoDone() async {
+        let up = #"{"a":"escalate"}"#
+        let h = FakeHands(), b = FakeBrain([up, up, #"{"a":"click","id":1}{"a":"done"}"#])
+        let l = await go("do the thing", h, b)
+        #expect(b.models == [.sonnet, .opus, .opus]); #expect(b.asked[2].contains("no stronger model"))
+        #expect(h.done.count == 1); #expect(l.ended == ["finished "])
+        let l2 = await go("do the thing", FakeHands(), FakeBrain(Array(repeating: up, count: 20)))
+        #expect(l2.ended.count == 1); #expect(l2.ended.first?.hasPrefix("failed I didn't do anything") == true)
+        #expect(Prompt.system.contains("escalate")); #expect(!Prompt.system(for: .opus).contains("escalate"))
+        #expect(Prompt.system(for: .opus).contains(#"{"a":"done""#))
+    }
+    @Test func doneWithNothingDoneIsNotDone() async {
+        let h = FakeHands(), b = FakeBrain([#"{"a":"done"}"#, #"{"a":"click","id":1}{"a":"done"}"#])
+        let l = await go("do the thing", h, b)
+        #expect(b.asked[1].contains("Nothing has been done yet")); #expect(h.done.count == 1); #expect(l.ended == ["finished "])
+        let l2 = await go("do the thing", FakeHands(), FakeBrain(Array(repeating: #"{"a":"done"}"#, count: 5)))
+        #expect(l2.ended.first?.hasPrefix("failed") == true)
+        let l3 = await go("what is this", FakeHands(), FakeBrain([#"{"a":"done","text":"A note"}"#]))
+        #expect(l3.ended == ["finished A note"])
+    }
+    @Test func noIsNeverPushedPast() async {
+        let h = FakeHands(), b = FakeBrain([#"{"a":"click","id":1}"#, #"{"a":"done"}"#]); h.contexts = send
+        let l = await go("do the thing", h, b, yes: false)
+        #expect(h.done.isEmpty); #expect(b.asked.count == 2); #expect(l.ended == ["finished Nothing was done, since you said no."])
+    }
+    @Test func missingPictureIsMentioned() async {
+        let b = FakeBrain([#"{"a":"look","image":true}"#, #"{"a":"click","id":1}{"a":"done"}"#])
+        _ = await go("do the thing", FakeHands(), b)
+        #expect(b.asked[1].contains("No picture could be taken"))
+    }
     @Test func failureIsReportedEvenAfterDone() async {
         let h = FakeHands(), b = FakeBrain([#"{"a":"click","id":1}{"a":"done"}"#])
         h.onPerform = { _, _ in throw HandsError.failed("gone") }
@@ -171,6 +201,8 @@ private let send: (Action) -> GateContext = { _ in GateContext(app: "Mail", bund
     @Test func onlyWholePhrasesCount() {
         #expect(Spoken.parse("Yes.") == .yes)
         #expect(Spoken.parse("No, don’t!") == .no)
+        #expect(Spoken.parse("Yes, always.") == .always)
+        #expect(Spoken.parse("Always send it to Sam") == nil)
         #expect(Spoken.parse("Never mind.") == .stop)
         #expect(Spoken.parse("Keep going") == .resume)
         #expect(Spoken.parse("Yes, but change the title first") == nil)
@@ -210,6 +242,39 @@ private let send: (Action) -> GateContext = { _ in GateContext(app: "Mail", bund
     @Test func spokenCommasStillCountAsInstant() {
         #expect(Instant.parse("Hey Claude, open Notes, please.", apps: apps, browserInFront: false) == [.open(app: "Notes")])
         #expect(Instant.parse("Please scroll down.", apps: apps, browserInFront: false) == [.scroll(.down, pages: 0.8, id: nil)])
+    }
+    @Test func forgettingDropsEarlierRequests() async {
+        let h = FakeHands(), b = FakeBrain([])
+        let r = Runner(hands: h, brain: b, apps: { [:] }, confirm: { _, _ in .yes }, question: { _ in nil }, emit: { _ in })
+        await r.run("do the thing", control: RunControl())
+        await r.run("do another", control: RunControl())
+        #expect(b.asked.last!.contains("EARLIER REQUESTS: do the thing"))
+        r.forget()
+        await r.run("do a third", control: RunControl())
+        #expect(!b.asked.last!.contains("EARLIER REQUESTS"))
+    }
+    @Test func alwaysCoversTheSameButtonUntilForgotten() async {
+        let h = FakeHands(), b = FakeBrain([]), log = Log(); var label = "Send"
+        h.contexts = { _ in GateContext(app: "Mail", bundleID: "com.apple.mail", target: Element(id: 1, role: "button", label: label)) }
+        let r = Runner(hands: h, brain: b, apps: { [:] }, confirm: { q, _ in log.asks.append(q); return log.answer },
+                       question: { _ in nil }, emit: { _ in })
+        func press() async { b.replies = [#"{"a":"click","id":1}{"a":"done"}"#]; await r.run("mail it off", control: RunControl()) }
+        await press(); #expect(log.asks.count == 1); #expect(!r.allowsAny)      // a plain yes is for one step
+        log.answer = .always; await press(); #expect(log.asks.count == 2)
+        log.answer = .no
+        await press(); #expect(log.asks.count == 2); #expect(h.done.count == 3)  // covered now
+        label = "Delete"; await press(); #expect(log.asks.count == 3); #expect(h.done.count == 3)
+        label = "Send"; r.forget()
+        await press(); #expect(log.asks.count == 4); #expect(h.done.count == 3)
+    }
+    @Test func alwaysNeverBeatsARefusal() async {
+        let h = FakeHands(), b = FakeBrain([]); var guarded = Protected()
+        h.contexts = { _ in GateContext(app: "Mail", bundleID: "com.apple.mail", target: Element(id: 1, role: "button", label: "Send"), guarded: guarded) }
+        let r = Runner(hands: h, brain: b, apps: { [:] }, confirm: { _, _ in .always }, question: { _ in nil }, emit: { _ in })
+        b.replies = [#"{"a":"click","id":1}{"a":"done"}"#]; await r.run("mail it off", control: RunControl())
+        guarded = Protected(name: "Mail", bundles: ["com.apple.mail"])
+        b.replies = [#"{"a":"click","id":1}{"a":"done"}"#]; await r.run("mail it off", control: RunControl())
+        #expect(h.done.count == 1)
     }
     @Test func everyRequestStartsFromTheFrontApp() async {
         let h = FakeHands(), b = FakeBrain([#"{"a":"done"}"#])

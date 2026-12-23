@@ -31,21 +31,31 @@ public enum RunEvent: Sendable {
 public final class Runner: @unchecked Sendable {
     private let hands: Hands, brain: Brain
     private let apps: @Sendable () -> [String: String]
-    private let confirm: @Sendable (String) async -> Bool
+    private let confirm: @Sendable (String, Similar?) async -> Answer
     private let question: @Sendable (String) async -> String?
     private let emit: @Sendable (RunEvent) -> Void
     private var history: [String] = []
+    private let lock = NSLock()
+    private var allowed: Set<Similar> = []
     public var maxTurns = 14, maxActions = 80
 
     public init(hands: Hands, brain: Brain, apps: @escaping @Sendable () -> [String: String],
-                confirm: @escaping @Sendable (String) async -> Bool,
+                confirm: @escaping @Sendable (String, Similar?) async -> Answer,
                 question: @escaping @Sendable (String) async -> String?,
                 emit: @escaping @Sendable (RunEvent) -> Void) {
         self.hands = hands; self.brain = brain; self.apps = apps
         self.confirm = confirm; self.question = question; self.emit = emit
     }
 
-    private struct Run { var typed = ""; var actions = 0; var start = Date(); var first: TimeInterval?; var log: [String] = [] }
+    /// Drops the earlier requests sent along with a new one, and every "always". Call between runs.
+    public func forget() { history = []; askAgain() }
+    /// Takes back every "always". Safe during a run.
+    public func askAgain() { lock.withLock { allowed = [] } }
+    public var allowsAny: Bool { lock.withLock { !allowed.isEmpty } }
+
+    private struct Run { var typed = ""; var actions = 0; var start = Date(); var first: TimeInterval?; var log: [String] = []
+        /// Why a step was held back, so ending there isn't taken for giving up.
+        var refusal: String? }
     private enum Step { case next, replan, stopped }
 
     public func run(_ request: String, control: RunControl) async {
@@ -72,11 +82,14 @@ public final class Runner: @unchecked Sendable {
         }
 
         var (model, task) = Model.pick(request)
-        var image = false, firstTurn = true
+        var image = false, firstTurn = true, nudges = 0
         for _ in 0..<maxTurns {
             if await control.settled() == .stopped { emit(.stopped); return }
             let snap = await hands.snapshot(image: image)
             emit(.thinking(model))
+            if image, snap.pngBase64 == nil {
+                r.log.append("No picture could be taken. Don't ask for one again; work from the SCREEN list, menus and keyboard.")
+            }
             let text = firstTurn ? Prompt.first(task, snap, history: history) : Prompt.next(task, snap, log: r.log)
             r.log = []; image = false; firstTurn = false
             var stream = ActionStream()
@@ -95,7 +108,11 @@ public final class Runner: @unchecked Sendable {
                             case .done(let t): last = t; finished = true; break reply
                             case .look(let img): image = img; again = true; break reply
                             case .escalate:
-                                if model == .opus { continue }
+                                if model == .opus {
+                                    nudges += 1; again = true
+                                    r.log.append("There is no stronger model to hand over to. Carry out the request yourself, or use done with text saying what stopped you.")
+                                    break reply
+                                }
                                 model = .opus; firstTurn = true; again = true; break reply
                             case .say(let t): emit(.caption(t))
                             case .ask(let q):
@@ -117,9 +134,20 @@ public final class Runner: @unchecked Sendable {
             }
 
             if control.state == .stopped { emit(.stopped); return }
+            if nudges > 2 { emit(.failed(Self.nothingDone(r.actions))); return }
+            // Without any step or answer, "Done." would be a lie.
+            let empty = r.actions == 0 && (last ?? "").isEmpty
+            if finished || (!again && produced && control.state == .running), r.log.isEmpty, empty {
+                // A no is final: say so, and never push Claude to carry on.
+                if let why = r.refusal { emit(.finished(why)); return }
+                nudges += 1
+                if nudges > 1 { emit(.failed(Self.nothingDone(0))); return }
+                r.log.append("Nothing has been done yet. Carry out the request, or use done with text saying why there is nothing to do.")
+                continue
+            }
             if finished {
                 // A step that failed in the same reply means "done" was written too early.
-                if r.log.isEmpty { history.append(task); emit(.finished(last)); return }
+                if r.log.isEmpty { remember(task, r); emit(.finished(last)); return }
                 continue
             }
             if control.state == .paused {
@@ -131,11 +159,19 @@ public final class Runner: @unchecked Sendable {
             }
             if !again {
                 if !produced { emit(.failed("Claude gave no steps for that.")); return }
-                if r.log.isEmpty { history.append(task); emit(.finished(last)); return }
+                if r.log.isEmpty { remember(task, r); emit(.finished(last)); return }
             }
             if r.actions >= maxActions { break }
         }
         emit(.failed("I stopped after \(r.actions) steps without finishing."))
+    }
+
+    /// Asked again, Claude shouldn't take a request that led to nothing for one already carried out.
+    private func remember(_ task: String, _ r: Run) { history.append(r.actions == 0 ? "\(task) (answered, no steps taken)" : task) }
+
+    private static func nothingDone(_ steps: Int) -> String {
+        steps == 0 ? "I didn't do anything: Claude couldn't work out the steps. Try saying it another way."
+                   : "I stopped after \(steps) steps: Claude couldn't work out the rest."
     }
 
     private func step(_ action: Action, _ r: inout Run, _ control: RunControl) async -> Step {
@@ -145,10 +181,14 @@ public final class Runner: @unchecked Sendable {
 
         var context = await hands.context(for: action, typed: r.typed)
         var verdict = Gate.judge(action, context)
+        let kind = Gate.similar(action, context)
+        if case .confirm = verdict, let kind, lock.withLock({ allowed.contains(kind) }) { verdict = .allow }
         if case .confirm(let why) = verdict {
-            guard await confirm(why) else {
+            let answer = await confirm(why, kind)
+            guard answer != .no else {
                 if control.state == .stopped { return .stopped }
                 emit(.refused("Skipped: \(why)"))
+                r.refusal = "Nothing was done, since you said no."
                 r.log.append("The owner said no to: \(why) Don't try it another way.")
                 return .replan
             }
@@ -156,10 +196,14 @@ public final class Runner: @unchecked Sendable {
             // The screen may have moved on while the question was up, so the yes only covers the same thing.
             context = await hands.context(for: action, typed: r.typed)
             verdict = Gate.judge(action, context)
-            if verdict == .confirm(why) { verdict = .allow }
+            if verdict == .confirm(why) {
+                verdict = .allow
+                if answer == .always, let kind, Gate.similar(action, context) == kind { _ = lock.withLock { allowed.insert(kind) } }
+            }
             else if verdict != .allow { r.log.append("The screen changed while asking."); return .replan }
         }
         if case .deny(let why) = verdict {
+            r.refusal = "Nothing was done. \(why)"
             emit(.refused(why)); r.log.append("Refused: \(why)"); return .replan
         }
         // Last look at the switch: a stop during the checks above must win.

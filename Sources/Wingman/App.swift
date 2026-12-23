@@ -19,7 +19,7 @@ import WingmanCore
     private(set) var hands: MacHands!
     private(set) var runner: Runner!
     private(set) var control: RunControl?
-    private var waitingYes: CheckedContinuation<Bool, Never>?
+    private var waitingYes: CheckedContinuation<Answer, Never>?
     private var waitingReply: CheckedContinuation<String?, Never>?
     private var hotKey: EventHotKeyRef?
     /// When the talk key went down, and what the bar showed before that.
@@ -43,7 +43,7 @@ import WingmanCore
         hands.onDry = { s in Task { @MainActor in self.log(s) } }
         let index = index
         runner = Runner(hands: hands, brain: brain, apps: { index.names },
-                        confirm: { q in await self.askYes(q) }, question: { q in await self.askText(q) },
+                        confirm: { q, kind in await self.askYes(q, kind) }, question: { q in await self.askText(q) },
                         emit: { e in Task { @MainActor in self.show(e) } })
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = NSImage(systemSymbolName: "cursorarrow.rays", accessibilityDescription: "Wingman")
@@ -96,6 +96,11 @@ import WingmanCore
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let ask = menu.addItem(withTitle: "Ask Wingman (⌃⌥Space)", action: #selector(toggle), keyEquivalent: ""); ask.target = self
+        // No action greys it out: a running task still needs its conversation.
+        menu.addItem(withTitle: "Clear Context", action: control == nil ? #selector(clearContext) : nil, keyEquivalent: "").target = self
+        if runner.allowsAny {
+            menu.addItem(withTitle: "Take Back Every “Always”", action: #selector(askAgain), keyEquivalent: "").target = self
+        }
         if !AXIsProcessTrusted() {
             menu.addItem(withTitle: "Turn On Accessibility…", action: #selector(openAccessibility), keyEquivalent: "").target = self
         }
@@ -104,6 +109,16 @@ import WingmanCore
         }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Wingman", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    }
+
+    @objc private func askAgain() { runner.askAgain(); log("asking again") }
+
+    /// Forgets earlier requests, screens and every "always". The next request starts a fresh Claude.
+    @objc func clearContext() {
+        guard control == nil else { return }
+        brain.closeAll(); runner.forget()
+        bar.show(.message("Context cleared."), hideAfter: 1.5)
+        log("context cleared")
     }
 
     @objc private func openAccessibility() {
@@ -244,7 +259,13 @@ import WingmanCore
     private func said(_ text: String) async {
         let short = Spoken.parse(text)
         if waitingYes != nil {
-            switch short { case .yes: settleYes(true); case .no: settleYes(false); case .stop: stop(); default: backToTask() }
+            switch short {
+            case .yes: settleYes(.yes)
+            case .always: settleYes(.always)   // counts as a plain yes when Always isn't on offer
+            case .no: settleYes(.no)
+            case .stop: stop()
+            default: backToTask()
+            }
         } else if waitingReply != nil {
             if short == .stop { stop() } else if text.isEmpty { backToTask() } else { settleReply(text) }
         } else if let c = control {
@@ -264,21 +285,21 @@ import WingmanCore
         if talkStart != nil { talkStart = nil; listener.cancel(); if control == nil { bar.show(.hidden) } }
         guard let c = control, c.stop() else { return }
         brain.interrupt()
-        settleYes(false); settleReply(nil)
+        settleYes(.no); settleReply(nil)
         bar.show(.message("Stopped."), hideAfter: 1.5)
         log("stopped by the user")
     }
 
-    private func askYes(_ q: String) async -> Bool {
+    private func askYes(_ q: String, _ kind: Similar?) async -> Answer {
         log("CONFIRM \(q)")
-        if unattended { return false }
-        guard control?.state != .stopped else { return false }
+        if unattended { return .no }
+        guard control?.state != .stopped else { return .no }
         NSSound(named: "Tink")?.play()
-        let yes = await withCheckedContinuation { c in waitingYes = c; bar.show(.confirm(q)) }
+        let answer = await withCheckedContinuation { c in waitingYes = c; bar.show(.confirm(q, always: kind?.title)) }
         if control?.state == .running { bar.show(.working) }
-        return yes
+        return answer
     }
-    private func settleYes(_ v: Bool) { let c = waitingYes; waitingYes = nil; c?.resume(returning: v) }
+    private func settleYes(_ v: Answer) { let c = waitingYes; waitingYes = nil; c?.resume(returning: v) }
 
     private func askText(_ q: String) async -> String? {
         log("ASK \(q)")

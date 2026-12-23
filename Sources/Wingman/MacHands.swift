@@ -115,7 +115,10 @@ final class MacHands: Hands, @unchecked Sendable {
         guard CGPreflightScreenCaptureAccess(), let app = front,
               let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else { return nil }
         let mine = content.windows.filter { $0.owningApplication?.processID == app.processIdentifier && $0.windowLayer == 0 && $0.frame.width > 80 }
-        guard let w = mine.first else { return nil }
+        // A full-screen app also has thin title strips and floating panels, so take the window that is being read.
+        let focus = AXUIElementCreateApplication(app.processIdentifier).element("AXFocusedWindow")?.frame
+        let same = focus.flatMap { f in mine.first { abs($0.frame.minX - f.minX) + abs($0.frame.minY - f.minY) + abs($0.frame.width - f.width) + abs($0.frame.height - f.height) < 8 } }
+        guard let w = same ?? mine.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) else { return nil }
         let cfg = SCStreamConfiguration()
         let scale = min(1, 1280 / w.frame.width)
         cfg.width = Int(w.frame.width * scale); cfg.height = Int(w.frame.height * scale); cfg.showsCursor = false

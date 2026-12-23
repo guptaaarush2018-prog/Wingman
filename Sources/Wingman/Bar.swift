@@ -1,8 +1,9 @@
 import AppKit
 import SwiftUI
+import WingmanCore
 
 @MainActor final class BarModel: ObservableObject {
-    enum Mode: Equatable { case hidden, input, listening, working, paused, confirm(String), question(String), message(String) }
+    enum Mode: Equatable { case hidden, input, listening, working, paused, confirm(String, always: String?), question(String), message(String) }
     @Published var mode: Mode = .hidden
     @Published var text = ""
     @Published var status = ""
@@ -11,7 +12,7 @@ import SwiftUI
     var submit: (String) -> Void = { _ in }
     var stop: () -> Void = {}
     var resume: () -> Void = {}
-    var answer: (Bool) -> Void = { _ in }
+    var answer: (Answer) -> Void = { _ in }
     var reply: (String?) -> Void = { _ in }
     var close: () -> Void = {}
 }
@@ -62,11 +63,17 @@ struct BarView: View {
             Spacer()
             Button("Stop", action: m.stop)
             Button("Continue", action: m.resume).buttonStyle(.borderedProminent)
-        case .confirm(let q):
-            Text(q).lineLimit(5).fixedSize(horizontal: false, vertical: true)
+        case .confirm(let q, let always):
+            VStack(alignment: .leading, spacing: 3) {
+                Text(q).lineLimit(5).fixedSize(horizontal: false, vertical: true)
+                if let always {
+                    Text("Always covers \(always)").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
             Spacer()
-            Button("No") { m.answer(false) }
-            Button("Yes") { m.answer(true) }.buttonStyle(.borderedProminent)
+            Button("No") { m.answer(.no) }
+            if always != nil { Button("Always") { m.answer(.always) }.help("Until you clear context or quit Wingman") }
+            Button("Yes") { m.answer(.yes) }.buttonStyle(.borderedProminent)
         case .question(let q):
             VStack(alignment: .leading, spacing: 6) {
                 Text(q).fixedSize(horizontal: false, vertical: true)

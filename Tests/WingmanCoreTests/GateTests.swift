@@ -93,6 +93,38 @@ private extension Verdict {
     }
 }
 
+@Suite struct SimilarTests {
+    private func press(_ label: String, _ bundle: String = "com.apple.mail", window: String = "Inbox") -> Similar? {
+        Gate.similar(click, ctx(bundle, target: el("button", label), window: window))
+    }
+    @Test func sameButtonSameApp() {
+        #expect(press("Send") != nil); #expect(press("Send") == press("send", window: "Another email"))
+        #expect(press("Send") != press("Delete")); #expect(press("Send") != press("Send", "com.new.chat"))
+    }
+    @Test func browsersGoByPage() {
+        let b = "com.nimbus.browser"
+        #expect(press("Send", b, window: "Inbox (3) - Mail") == press("Send", b, window: "Inbox (4) - Mail"))
+        #expect(press("Send", b, window: "Inbox - Mail") != press("Send", b, window: "Bank"))
+        #expect(press("Send", b, window: "") == nil)
+    }
+    @Test(arguments: ["", "Buy Now", "Pay $4.99", "Allow", "Install", "Log Out", "Empty Trash", "Delete Immediately", "Confirm"])
+    func someAlwaysAsk(_ label: String) { #expect(press(label) == nil) }
+    @Test func someAppsAlwaysAsk() {
+        for b in ["com.apple.Terminal", "com.microsoft.VSCode", "com.apple.systempreferences", "com.apple.shortcuts"] {
+            #expect(Gate.similar(.key("return"), ctx(b)) == nil, "\(b)")
+        }
+        #expect(press("Delete", "com.apple.finder") == nil)
+        #expect(Gate.similar(.url("http://localhost:1"), ctx()) == nil)
+        #expect(Gate.similar(.key("cmd+option+delete"), ctx("com.apple.finder")) == nil)
+    }
+    @Test func returnCountsAsTheButtonItPresses() {
+        let m = "com.apple.MobileSMS", plain = Gate.similar(.key("return"), ctx(m, focused: el("textarea", "Message")))
+        #expect(plain != nil); #expect(Gate.similar(.type(text: "hi\n", id: nil, clear: false), ctx(m)) == plain)
+        #expect(Gate.similar(.key("return"), ctx(m, button: el("button", "Delete"))) == press("Delete", m))
+        #expect(Gate.similar(.key("return"), ctx(m, button: el("button", "Pay"))) == nil)
+    }
+}
+
 private let guarded = Protected(name: "Study Guard", bundles: ["local.studyguard"], terms: ["studyguard", "guard pause"],
                                 windows: ["Login Items"],
                                 blockedApps: [.init(bundle: "com.example.editor", pathSuffix: "/Editor.app")])

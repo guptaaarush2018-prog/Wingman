@@ -27,7 +27,9 @@ Then turn on these permissions in System Settings > Privacy & Security:
 | Stop | Press Esc twice, or say "stop". |
 | Pause | Move the mouse, click or type. Press Continue or say "continue" to go on. |
 | Answer a question | Use the command bar, or hold Right Option and say the answer. |
+| Stop being asked | Press Always, or say "always". It covers the same button or key in that app until you clear context or quit. |
 | Change the task | Talk over it. Anything that isn't a control word replaces it. |
+| Start fresh | Pick "Clear Context" in the menu bar. It's greyed out while a task is running. |
 | Force Opus | Start with "opus:", "opus," or "think hard:". |
 
 An orange cursor shows where Claude is about to click. If a step has to move your real pointer, it goes back afterwards.
@@ -75,13 +77,15 @@ flowchart LR
 
 "Sounds hard" means the request has a phrase such as "compare", "research", "summarize" or "figure out". The full list is in `Model.pick` in `Instant.swift`. Both models run at low effort.
 
-Wingman keeps a `claude` process running for each model so later requests start faster. It drops one after 15 idle minutes, and replaces it after 30 requests or 60,000 tokens of context.
+Wingman keeps a `claude` process running for each model so later requests start faster. It drops one after 15 idle minutes, and replaces it after 30 requests or 60,000 tokens of context. "Clear Context" drops them all at once, along with the recent requests Wingman sends for reference and anything you pressed Always for.
 
 ## Safety
 
 `Gate` checks each step against what's on screen at that moment, using fixed rules that Claude can't skip.
 
 It asks before anything that looks like sending, deleting, buying, installing or approving, and before pressing Return where that might send a message. In a terminal or code editor it asks before Return every time. If it can't tell what a button does, it may ask anyway.
+
+Pressing Always skips the question for the same button or key in the same app. In a browser, it only counts on pages with the same title. "Take Back Every Always" in the menu bar undoes it. Wingman doesn't offer it for purchases, permissions, installs, signing out, permanent deletes or unnamed buttons, or anywhere in System Settings, terminals and code editors.
 
 It won't type into password fields, force quit apps, open links other than http and https, or control its own window.
 

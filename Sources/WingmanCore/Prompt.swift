@@ -27,6 +27,11 @@ public enum Prompt {
     - Never enter passwords. If something is refused, don't try another way round it; say so in done.
     """
 
+    /// Opus has nobody to hand over to, so it isn't offered the choice.
+    public static func system(for model: Model) -> String {
+        model == .opus ? system.split(separator: "\n").filter { !$0.contains(#"{"a":"escalate"}"#) }.joined(separator: "\n") : system
+    }
+
     public static let warmUp = "Warm-up, no request yet. Reply with {\"a\":\"done\"}"
 
     public static func first(_ request: String, _ s: Snapshot, history: [String]) -> String {

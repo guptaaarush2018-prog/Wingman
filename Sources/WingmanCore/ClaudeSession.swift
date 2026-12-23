@@ -157,7 +157,7 @@ public final class ClaudeBrain: Brain, @unchecked Sendable {
         try lock.withLock {
             if let s = sessions[model], s.isAlive { return s }
             let s = ClaudeSession(model: model)
-            try s.start(system: Prompt.system, workDir: workDir)
+            try s.start(system: Prompt.system(for: model), workDir: workDir)
             sessions[model] = s
             return s
         }
