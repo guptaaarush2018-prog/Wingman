@@ -2,7 +2,7 @@ import Foundation
 
 /// Short things said while a task is running or a question is up.
 public enum Spoken: Equatable, Sendable {
-    case yes, always, no, stop, resume
+    case yes, always, no, stop, resume, autoOn, autoOff
 
     /// Only the whole phrase counts, so "yes but change the title" is not a yes.
     public static func parse(_ s: String) -> Spoken? {
@@ -15,6 +15,8 @@ public enum Spoken: Equatable, Sendable {
         case "no", "nope", "no thanks", "don't", "no don't", "don't do it": return .no
         case "stop", "stop it", "cancel", "never mind", "nevermind", "stop stop": return .stop
         case "continue", "go on", "keep going", "carry on", "resume": return .resume
+        case "auto mode", "auto mode on", "turn on auto mode", "turn auto mode on", "auto accept", "auto accept on": return .autoOn
+        case "auto mode off", "turn off auto mode", "turn auto mode off", "auto accept off", "stop auto mode": return .autoOff
         default: return nil
         }
     }

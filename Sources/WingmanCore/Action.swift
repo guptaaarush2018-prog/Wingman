@@ -19,12 +19,14 @@ public enum Action: Equatable, Sendable {
     case look(image: Bool)
     case say(String)
     case ask(String)
+    /// What Claude wants to remember when a fresh Claude takes over partway through.
+    case note(String)
     case escalate
     case done(String?)
 
     public var changesMac: Bool {
         switch self {
-        case .wait, .look, .say, .ask, .escalate, .done: return false
+        case .wait, .look, .say, .ask, .note, .escalate, .done: return false
         default: return true
         }
     }
@@ -69,6 +71,7 @@ extension Action {
         case "look": return [.look(image: bool("image"))]
         case "say": return [.say(try need(str("text")))]
         case "ask": return [.ask(try need(str("text")))]
+        case "note": return [.note(try need(str("text")))]
         case "escalate": return [.escalate]
         case "done": return [.done(str("text"))]
         default: throw ActionError.malformed(json)

@@ -21,6 +21,10 @@ public enum RunEvent: Sendable {
     case doing(String)
     case caption(String)
     case refused(String)
+    /// Auto mode said yes to this.
+    case accepted(String)
+    /// A fresh Claude took over, with these notes.
+    case handedOff(String)
     case paused, resumed
     case finished(String?)
     case stopped
@@ -37,7 +41,11 @@ public final class Runner: @unchecked Sendable {
     private var history: [String] = []
     private let lock = NSLock()
     private var allowed: Set<Similar> = []
-    public var maxTurns = 14, maxActions = 80
+    private var _auto = false
+    /// Caps for a task that never ends. One that goes nowhere is caught much sooner by `maxIdle` and `maxRepeats`.
+    public var maxTurns = 120, maxActions = 400
+    /// Turns in a row without a step, and turns that did the same thing on the same screen.
+    public var maxIdle = 14, maxRepeats = 6
 
     public init(hands: Hands, brain: Brain, apps: @escaping @Sendable () -> [String: String],
                 confirm: @escaping @Sendable (String, Similar?) async -> Answer,
@@ -52,11 +60,16 @@ public final class Runner: @unchecked Sendable {
     /// Takes back every "always". Safe during a run.
     public func askAgain() { lock.withLock { allowed = [] } }
     public var allowsAny: Bool { lock.withLock { !allowed.isEmpty } }
+    /// Says yes for the owner, except to what `Gate.autoAccepts` leaves out. Can change during a run.
+    public var auto: Bool { get { lock.withLock { _auto } } set { lock.withLock { _auto = newValue } } }
 
     private struct Run { var typed = ""; var actions = 0; var start = Date(); var first: TimeInterval?; var log: [String] = []
+        /// Every step so far, and what the owner said, for a Claude that takes over partway.
+        var steps: [String] = [], kept: [String] = []
         /// Why a step was held back, so ending there isn't taken for giving up.
         var refusal: String? }
     private enum Step { case next, replan, stopped }
+    private enum Opening { case first, next, resume }
 
     public func run(_ request: String, control: RunControl) async {
         var r = Run()
@@ -82,18 +95,31 @@ public final class Runner: @unchecked Sendable {
         }
 
         var (model, task) = Model.pick(request)
-        var image = false, firstTurn = true, nudges = 0
+        var image = false, opening = Opening.first, nudges = 0, retries = 0, idle = 0
+        var notes: String?, seen: [String: Int] = [:]
+        func fail(_ why: String) { history.append("\(task) (didn't finish)"); emit(.failed(why)) }
         for _ in 0..<maxTurns {
             if await control.settled() == .stopped { emit(.stopped); return }
-            let snap = await hands.snapshot(image: image)
+            let snap = await hands.snapshot(image: image), before = r.steps.count
+            if opening == .next, !brain.remembers(model) { opening = .resume }
+            let long = opening != .resume && brain.isLong(model)
+            if long { brain.prepare(model) }
             emit(.thinking(model))
             if image, snap.pngBase64 == nil {
                 r.log.append("No picture could be taken. Don't ask for one again; work from the SCREEN list, menus and keyboard.")
             }
-            let text = firstTurn ? Prompt.first(task, snap, history: history) : Prompt.next(task, snap, log: r.log)
-            r.log = []; image = false; firstTurn = false
+            var text: String
+            switch opening {
+            case .first: text = Prompt.first(task, snap, history: history)
+            case .next: text = Prompt.next(task, snap, log: r.log)
+            case .resume: text = Prompt.resume(task, snap, log: r.log, history: history, steps: r.steps, kept: r.kept, notes: notes)
+            }
+            if auto { text += Prompt.auto }
+            if long { text += Prompt.askForNote }
+            let sent = r.log
+            r.log = []; image = false; opening = .next
             var stream = ActionStream()
-            var again = false, finished = false, produced = false
+            var again = false, finished = false, produced = false, noted = false
 
             do {
                 reply: for try await piece in brain.ask(text, model: model, pngBase64: snap.pngBase64) {
@@ -113,11 +139,13 @@ public final class Runner: @unchecked Sendable {
                                     r.log.append("There is no stronger model to hand over to. Carry out the request yourself, or use done with text saying what stopped you.")
                                     break reply
                                 }
-                                model = .opus; firstTurn = true; again = true; break reply
+                                model = .opus; opening = r.steps.isEmpty ? .first : .resume; again = true; break reply
+                            case .note(let t): notes = String(t.prefix(3000)); noted = long
                             case .say(let t): emit(.caption(t))
                             case .ask(let q):
                                 guard let answer = await question(q) else { control.stop(); emit(.stopped); return }
-                                r.log.append("You asked: \(q)\nOWNER: \(answer)"); again = true; break reply
+                                r.log.append("You asked: \(q)\nOWNER: \(answer)"); r.kept.append("You asked: \(q) OWNER: \(answer)")
+                                again = true; break reply
                             default:
                                 switch await step(a, &r, control) {
                                 case .next: break
@@ -130,25 +158,36 @@ public final class Runner: @unchecked Sendable {
                 }
             } catch {
                 if control.state == .stopped { emit(.stopped); return }
-                emit(.failed(error.localizedDescription)); return
+                retries += 1
+                guard retries < 3, Self.worthRetrying(error) else { fail(error.localizedDescription); return }
+                // One bad reply or a crashed process shouldn't cost the whole task.
+                try? await Task.sleep(for: retryDelay * retries)
+                brain.renew(model)
+                r.log = sent + r.log; opening = r.steps.isEmpty && notes == nil ? .first : .resume
+                continue
             }
+            retries = 0
 
             if control.state == .stopped { emit(.stopped); return }
-            if nudges > 2 { emit(.failed(Self.nothingDone(r.actions))); return }
+            if r.steps.count > before { nudges = 0; idle = 0 } else { idle += 1 }
+            if nudges > 2 { fail(Self.nothingDone(r.actions)); return }
             // Without any step or answer, "Done." would be a lie.
             let empty = r.actions == 0 && (last ?? "").isEmpty
             if finished || (!again && produced && control.state == .running), r.log.isEmpty, empty {
                 // A no is final: say so, and never push Claude to carry on.
                 if let why = r.refusal { emit(.finished(why)); return }
                 nudges += 1
-                if nudges > 1 { emit(.failed(Self.nothingDone(0))); return }
+                if nudges > 1 { fail(Self.nothingDone(0)); return }
                 r.log.append("Nothing has been done yet. Carry out the request, or use done with text saying why there is nothing to do.")
                 continue
             }
             if finished {
                 // A step that failed in the same reply means "done" was written too early.
                 if r.log.isEmpty { remember(task, r); emit(.finished(last)); return }
-                continue
+                last = nil
+            }
+            if noted, opening == .next {
+                brain.renew(model); opening = .resume; emit(.handedOff(notes ?? ""))
             }
             if control.state == .paused {
                 emit(.paused)
@@ -157,13 +196,29 @@ public final class Runner: @unchecked Sendable {
                 r.log.append("The owner took over for a moment, then let you go on. The screen may have changed.")
                 continue
             }
-            if !again {
-                if !produced { emit(.failed("Claude gave no steps for that.")); return }
-                if r.log.isEmpty { remember(task, r); emit(.finished(last)); return }
+            if !again, !finished, r.log.isEmpty {
+                // Running out of steps to write isn't the same as being finished, so only "done" ends a task.
+                if !produced, !noted { nudges += 1 }
+                r.log.append("Your last reply had no done or look at the end. If every part of the request is finished, send done. If not, carry on.")
             }
             if r.actions >= maxActions { break }
+            let turn = snap.describe() + r.steps[before...].joined(separator: "\n")
+            seen[turn, default: 0] += 1
+            if idle >= maxIdle || (r.steps.count > before && seen[turn]! >= maxRepeats) {
+                fail("I stopped after \(r.actions) steps: Claude was going round in circles."); return
+            }
         }
-        emit(.failed("I stopped after \(r.actions) steps without finishing."))
+        fail("I stopped after \(r.actions) steps without finishing.")
+    }
+
+    /// Pause before trying again after an error; the second try waits twice as long.
+    var retryDelay = Duration.seconds(1)
+
+    /// Trying again won't help when the plan's limit is used up or nobody is logged in.
+    static func worthRetrying(_ e: Error) -> Bool {
+        if case BrainError.notFound = e { return false }
+        let s = e.localizedDescription.lowercased()
+        return !["limit", "log in", "login", "logged in", "credit", "authenticat", "api key"].contains(where: s.contains)
     }
 
     /// Asked again, Claude shouldn't take a request that led to nothing for one already carried out.
@@ -183,13 +238,15 @@ public final class Runner: @unchecked Sendable {
         var verdict = Gate.judge(action, context)
         let kind = Gate.similar(action, context)
         if case .confirm = verdict, let kind, lock.withLock({ allowed.contains(kind) }) { verdict = .allow }
+        if case .confirm(let why) = verdict, auto, Gate.autoAccepts(action, context) { emit(.accepted(why)); verdict = .allow }
         if case .confirm(let why) = verdict {
             let answer = await confirm(why, kind)
             guard answer != .no else {
                 if control.state == .stopped { return .stopped }
                 emit(.refused("Skipped: \(why)"))
                 r.refusal = "Nothing was done, since you said no."
-                r.log.append("The owner said no to: \(why) Don't try it another way.")
+                let no = "The owner said no to: \(why) Don't try it another way."
+                r.log.append(no); r.kept.append(no)
                 return .replan
             }
             if control.state == .stopped { return .stopped }
@@ -211,7 +268,7 @@ public final class Runner: @unchecked Sendable {
 
         emit(.doing(Self.caption(action, context)))
         if r.first == nil { r.first = Date().timeIntervalSince(r.start) }
-        r.actions += 1
+        r.actions += 1; r.steps.append(Self.caption(action, context))
         do { try await hands.perform(action, control: control) }
         catch HandsError.interrupted { return after(control) }
         catch { r.log.append("Failed: \(Self.caption(action, context)): \(error.localizedDescription)"); return .replan }

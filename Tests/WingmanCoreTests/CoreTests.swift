@@ -67,9 +67,16 @@ final class FakeHands: Hands, @unchecked Sendable {
 }
 final class FakeBrain: Brain, @unchecked Sendable {
     var replies: [String]; var asked: [String] = []; var models: [Model] = []; var interrupts = 0
+    var long: (Int) -> Bool = { _ in false }, renewed = 0, prepared = 0, errors: [Error] = []
+    var gone = false
+    func remembers(_ model: Model) -> Bool { !gone }
+    func isLong(_ model: Model) -> Bool { long(asked.count) }
+    func prepare(_ model: Model) { prepared += 1 }
+    func renew(_ model: Model) { renewed += 1 }
     init(_ r: [String]) { replies = r }
     func ask(_ text: String, model: Model, pngBase64: String?) -> AsyncThrowingStream<String, Error> {
         asked.append(text); models.append(model)
+        if !errors.isEmpty { let e = errors.removeFirst(); return AsyncThrowingStream { $0.finish(throwing: e) } }
         let r = replies.isEmpty ? #"{"a":"done","text":"ok"}"# : replies.removeFirst()
         return AsyncThrowingStream { c in r.forEach { c.yield(String($0)) }; c.finish() }
     }
@@ -194,6 +201,73 @@ private let send: (Action) -> GateContext = { _ in GateContext(app: "Mail", bund
         let h = FakeHands(), b = FakeBrain([#"{"a":"ask","text":"Which?"}"#])
         _ = await go("do the thing", h, b)
         #expect(b.asked.last!.contains("OWNER: blue"))
+    }
+}
+
+@Suite struct LongTaskTests {
+    private func pages(_ h: FakeHands) { h.contexts = { _ in GateContext(app: "Shop", bundleID: "com.shop", target: Element(id: 1, role: "button", label: "Page \(h.done.count)")) } }
+
+    @Test func longTasksRunToTheEnd() async {
+        let h = FakeHands(); pages(h)
+        let b = FakeBrain(Array(repeating: #"{"a":"click","id":1}{"a":"look"}"#, count: 40) + [#"{"a":"done","text":"all"}"#])
+        let l = await go("do the thing", h, b)
+        #expect(h.done.count == 40); #expect(l.ended == ["finished all"])
+    }
+    @Test func goingInCirclesStops() async {
+        let h = FakeHands(), b = FakeBrain(Array(repeating: #"{"a":"click","id":1}{"a":"look"}"#, count: 50))
+        let l = await go("do the thing", h, b)
+        #expect(h.done.count == 6); #expect(l.ended.first?.contains("circles") == true)
+    }
+    @Test func onlyDoneEndsATask() async {
+        let h = FakeHands(), b = FakeBrain([#"{"a":"click","id":1}"#, #"{"a":"click","id":1}{"a":"done"}"#])
+        let l = await go("do the thing", h, b)
+        #expect(h.done.count == 2); #expect(b.asked[1].contains("no done or look")); #expect(l.ended == ["finished "])
+    }
+    @Test func handsOffWithTheNote() async {
+        let h = FakeHands(), b = FakeBrain([#"{"a":"ask","text":"Which?"}"#, #"{"a":"click","id":1}{"a":"look"}"#,
+                                            #"{"a":"note","text":"total 42"}{"a":"click","id":1}{"a":"look"}"#, #"{"a":"done","text":"42"}"#])
+        b.long = { $0 == 2 }
+        let l = await go("do the thing", h, b)
+        #expect(b.prepared == 1); #expect(b.renewed == 1); #expect(l.ended == ["finished 42"])
+        #expect(b.asked[2].contains("fresh one")); #expect(!b.asked[1].contains("fresh one"))
+        #expect(b.asked[3].contains("total 42")); #expect(b.asked[3].contains("STEPS DONE SO FAR (2)")); #expect(b.asked[3].contains("OWNER: blue"))
+    }
+    @Test func aLostConversationIsExplainedAgain() async {
+        let b = FakeBrain([#"{"a":"click","id":1}{"a":"look"}"#]); b.gone = true
+        _ = await go("do the thing", FakeHands(), b)
+        #expect(!b.asked[0].contains("partway")); #expect(b.asked[1].contains("You are partway"))
+    }
+    @Test func noNoteNoHandoff() async {
+        let b = FakeBrain([#"{"a":"click","id":1}{"a":"look"}"#]); b.long = { _ in true }
+        _ = await go("do the thing", FakeHands(), b)
+        #expect(b.renewed == 0)
+    }
+    @Test func aNoSurvivesTheHandoff() async {
+        let h = FakeHands(), b = FakeBrain([#"{"a":"click","id":1}"#, #"{"a":"note","text":"n"}{"a":"look"}"#]); h.contexts = send
+        b.long = { $0 == 1 }
+        _ = await go("do the thing", h, b, yes: false)
+        #expect(b.asked[2].contains("The owner said no to"))
+    }
+    @Test func aCrashIsPickedUpFromTheSameSpot() async {
+        let h = FakeHands(), b = FakeBrain([#"{"a":"click","id":1}{"a":"done"}"#]); b.errors = [BrainError.exited("boom")]
+        let l = await go("do the thing", h, b)
+        #expect(b.renewed == 1); #expect(h.done.count == 1); #expect(l.ended == ["finished "])
+        let b2 = FakeBrain([]); b2.errors = [BrainError.failed("You've hit your limit · resets 3pm")]
+        #expect(await go("do the thing", FakeHands(), b2).ended == ["failed You've hit your limit · resets 3pm"]); #expect(b2.asked.count == 1)
+        let b3 = FakeBrain([]); b3.errors = Array(repeating: BrainError.failed("overloaded"), count: 5)
+        #expect(await go("do the thing", FakeHands(), b3).ended == ["failed overloaded"]); #expect(b3.asked.count == 3)
+    }
+    @Test func autoSaysYesButNotToEverything() async {
+        let h = FakeHands(), b = FakeBrain([]), log = Log(); var label = "Send"
+        h.contexts = { _ in GateContext(app: "Mail", bundleID: "com.apple.mail", target: Element(id: 1, role: "button", label: label)) }
+        let r = Runner(hands: h, brain: b, apps: { [:] }, confirm: { q, _ in log.asks.append(q); return .no }, question: { _ in nil }, emit: { _ in })
+        func press() async { b.replies = [#"{"a":"click","id":1}{"a":"done"}"#]; await r.run("mail it off", control: RunControl()) }
+        await press(); #expect(log.asks.count == 1); #expect(h.done.isEmpty); #expect(!b.asked[0].contains("AUTO MODE is on"))
+        r.auto = true
+        await press(); #expect(log.asks.count == 1); #expect(h.done.count == 1); #expect(b.asked.last!.contains("AUTO MODE is on"))
+        label = "Buy Now"; await press(); #expect(log.asks.count == 2); #expect(h.done.count == 1)
+        r.auto = false; label = "Send"
+        await press(); #expect(log.asks.count == 3); #expect(h.done.count == 1)
     }
 }
 

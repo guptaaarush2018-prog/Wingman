@@ -20,7 +20,7 @@ public final class ClaudeSession: @unchecked Sendable {
     private var partial = Data()
     private var turns: [Turn] = []
     private var lastError = ""
-    private var _tokens = 0, _asked = 0, _lastUsed = Date(), _alive = false
+    private var _tokens = 0, _lastUsed = Date(), _alive = false
     private final class Turn { let out: AsyncThrowingStream<String, Error>.Continuation?; var sawText = false
         init(_ o: AsyncThrowingStream<String, Error>.Continuation?) { out = o } }
 
@@ -28,8 +28,10 @@ public final class ClaudeSession: @unchecked Sendable {
 
     public var isAlive: Bool { lock.withLock { _alive } }
     public var idle: TimeInterval { lock.withLock { turns.isEmpty ? Date().timeIntervalSince(_lastUsed) : 0 } }
-    /// Screen lists pile up in the conversation, so it gets replaced before it grows slow.
-    public var isStale: Bool { lock.withLock { _tokens > 60_000 || _asked > 30 } }
+    /// Screen lists pile up in the conversation and all of it is read again every turn, so it gets replaced.
+    /// Starting over costs only about 1,500 tokens here, which is why this is far below Relay's 100k.
+    public static let handOffAt = 20_000
+    public var isStale: Bool { contextTokens > Self.handOffAt }
     public var contextTokens: Int { lock.withLock { _tokens } }
 
     public static func findClaude() -> String? {
@@ -82,7 +84,7 @@ public final class ClaudeSession: @unchecked Sendable {
     }
 
     private func send(_ text: String, image: String?, turn: Turn) {
-        lock.withLock { turns.append(turn); _asked += 1; _lastUsed = Date() }
+        lock.withLock { turns.append(turn); _lastUsed = Date() }
         var content: Any = text
         if let image {
             content = [["type": "image", "source": ["type": "base64", "media_type": "image/png", "data": image]],
@@ -139,12 +141,20 @@ public final class ClaudeSession: @unchecked Sendable {
 public protocol Brain: AnyObject, Sendable {
     func ask(_ text: String, model: Model, pngBase64: String?) -> AsyncThrowingStream<String, Error>
     func interrupt()
+    /// False when the conversation is gone, so the next message has to explain the task again.
+    func remembers(_ model: Model) -> Bool
+    /// Whether the conversation has grown enough to be worth replacing.
+    func isLong(_ model: Model) -> Bool
+    /// Starts a replacement in the background, so `renew` doesn't have to wait for it.
+    func prepare(_ model: Model)
+    /// Swaps in a fresh conversation that has seen nothing.
+    func renew(_ model: Model)
 }
 
 /// Keeps sessions warm while they are being used and drops them after a while, since each holds memory.
 public final class ClaudeBrain: Brain, @unchecked Sendable {
     private let lock = NSLock()
-    private var sessions: [Model: ClaudeSession] = [:]
+    private var sessions: [Model: ClaudeSession] = [:], spares: [Model: ClaudeSession] = [:]
     private let workDir: URL
     public var keepWarm: TimeInterval = 15 * 60
 
@@ -156,11 +166,28 @@ public final class ClaudeBrain: Brain, @unchecked Sendable {
     private func session(_ model: Model) throws -> ClaudeSession {
         try lock.withLock {
             if let s = sessions[model], s.isAlive { return s }
-            let s = ClaudeSession(model: model)
-            try s.start(system: Prompt.system(for: model), workDir: workDir)
+            let s = try spares.removeValue(forKey: model).flatMap { $0.isAlive ? $0 : nil } ?? fresh(model)
             sessions[model] = s
             return s
         }
+    }
+
+    private func fresh(_ model: Model) throws -> ClaudeSession {
+        let s = ClaudeSession(model: model)
+        try s.start(system: Prompt.system(for: model), workDir: workDir)
+        return s
+    }
+
+    public func remembers(_ model: Model) -> Bool { lock.withLock { sessions[model]?.isAlive ?? false } }
+    public func isLong(_ model: Model) -> Bool { lock.withLock { sessions[model]?.isStale ?? false } }
+
+    public func prepare(_ model: Model) {
+        lock.withLock { if spares[model]?.isAlive != true { spares[model] = try? fresh(model) } }
+    }
+
+    public func renew(_ model: Model) {
+        lock.withLock { sessions.removeValue(forKey: model) }?.close()
+        warm(model)
     }
 
     public func ask(_ text: String, model: Model, pngBase64: String?) -> AsyncThrowingStream<String, Error> {
@@ -175,7 +202,10 @@ public final class ClaudeBrain: Brain, @unchecked Sendable {
         let old: [ClaudeSession] = lock.withLock {
             let gone = sessions.filter { $0.value.isStale || $0.value.idle > keepWarm || !$0.value.isAlive }
             gone.keys.forEach { sessions[$0] = nil }
-            return Array(gone.values)
+            // Left over when a task ended before its handoff. One for a session being replaced now is about to be used.
+            let extra = spares.filter { gone[$0.key]?.isStale != true }
+            extra.keys.forEach { spares[$0] = nil }
+            return Array(gone.values) + extra.values
         }
         for s in old {
             if s.isAlive, s.isStale, s.idle < 60 { warm(s.model) }
@@ -183,5 +213,7 @@ public final class ClaudeBrain: Brain, @unchecked Sendable {
         }
     }
 
-    public func closeAll() { lock.withLock { defer { sessions = [:] }; return Array(sessions.values) }.forEach { $0.close() } }
+    public func closeAll() {
+        lock.withLock { defer { sessions = [:]; spares = [:] }; return Array(sessions.values) + spares.values }.forEach { $0.close() }
+    }
 }

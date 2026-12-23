@@ -129,6 +129,40 @@ private let guarded = Protected(name: "Study Guard", bundles: ["local.studyguard
                                 windows: ["Login Items"],
                                 blockedApps: [.init(bundle: "com.example.editor", pathSuffix: "/Editor.app")])
 
+@Suite struct AutoTests {
+    @Test(arguments: ["Send", "Delete", "Move to Trash", "Post", "Submit", "Accept", "Replace", "Allow all cookies", ""])
+    func takes(_ label: String) { #expect(Gate.autoAccepts(click, ctx("com.apple.mail", target: el("button", label)))) }
+    @Test(arguments: ["Buy Now", "Pay $4.99", "Place your order", "Allow", "Install", "Log Out", "Delete Account", "Delete your account",
+                      "Empty Trash", "Delete Immediately", "Erase", "Confirm", "Shut Down"])
+    func leaves(_ label: String) {
+        #expect(!Gate.autoAccepts(click, ctx("com.apple.mail", target: el("button", label))))
+        #expect(!Gate.autoAccepts(.key("return"), ctx("com.apple.mail", focused: el("field", "Name"), button: el("button", label))))
+        #expect(!Gate.autoAccepts(.key("space"), ctx("com.apple.mail", focused: el("button", label))))
+    }
+    @Test(arguments: ["com.apple.Terminal", "com.apple.ScriptEditor2", "com.apple.systempreferences", ""])
+    func leavesApps(_ bundle: String) {
+        #expect(!Gate.autoAccepts(.key("return"), ctx(bundle, typed: "ls"))); #expect(!Gate.autoAccepts(click, ctx(bundle, target: el("button", "Send"))))
+    }
+    @Test func returnSendsAMessageButNotAPayment() {
+        #expect(Gate.autoAccepts(.key("return"), ctx("com.apple.MobileSMS", focused: el("textarea", "Message"), typed: "hi")))
+        #expect(!Gate.autoAccepts(.key("return"), ctx("com.apple.Safari", focused: el("field", "Zip"), window: "Checkout - Shop")))
+        #expect(!Gate.autoAccepts(click, ctx("com.apple.Safari", target: el("button", ""), window: "Payment")))
+        #expect(!Gate.autoAccepts(.key("return"), ctx("com.apple.Safari", focused: el("field", "", secure: true))))
+    }
+    @Test func editorTerminalsStillAsk() {
+        let code = "com.microsoft.VSCode"
+        #expect(Gate.autoAccepts(.key("return"), ctx(code, focused: el("textarea", "Message input"))))
+        #expect(!Gate.autoAccepts(.key("return"), ctx(code, focused: el("textarea", "Terminal 1, zsh"))))
+        #expect(!Gate.autoAccepts(.type(text: "ls\n", id: nil, clear: false), ctx(code, focused: el("textarea", "")))); #expect(!Gate.autoAccepts(.key("return"), ctx(code)))
+    }
+    @Test func deletesThatSkipTheTrashStillAsk() {
+        let finder = "com.apple.finder"
+        #expect(Gate.autoAccepts(.key("cmd+delete"), ctx(finder))); #expect(!Gate.autoAccepts(.key("cmd+option+delete"), ctx(finder)))
+        #expect(!Gate.autoAccepts(click, ctx(finder, target: el("button", "Delete")))); #expect(!Gate.autoAccepts(.key("cmd+shift+q"), ctx(finder)))
+        #expect(!Gate.autoAccepts(.url("localhost:3000"), ctx(finder)))
+    }
+}
+
 @Suite struct ProtectedTests {
     @Test func protectedAppsRefused() {
         #expect(Gate.judge(.open(app: "Guard"), ctx(path: "/Users/x/Applications/Guard.app", openID: "local.studyguard.app", guarded: guarded)).refuses)

@@ -10,6 +10,7 @@ import WingmanCore
 ///   --idle 20               waits until nobody has touched the Mac for this many seconds before each
 ///   --dump [--app X] [--private X --title T]   what Claude sees
 ///   --cursor                shows the cursor and the bar for a few seconds and checks they don't block clicks
+///   --auto                  auto mode for this run only
 ///   --brain, --dry, --image
 @MainActor enum DevDriver {
     static func start(_ d: AppDelegate) -> Bool {
@@ -32,6 +33,7 @@ import WingmanCore
             while CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: any) < wait { try? await Task.sleep(for: .milliseconds(500)) }
         }
         d.unattended = true
+        d.setAuto(a.contains("--auto"))
         d.log("accessibility \(AXIsProcessTrusted()) watch \(d.watch.start()) pictures \(CGPreflightScreenCaptureAccess()) front \(MacHands.front?.localizedName ?? "-")")
         Task {
             let before = MacHands.front

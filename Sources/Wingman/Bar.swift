@@ -9,6 +9,7 @@ import WingmanCore
     @Published var status = ""
     @Published var model = ""
     @Published var heard = ""
+    @Published var auto = false
     var submit: (String) -> Void = { _ in }
     var stop: () -> Void = {}
     var resume: () -> Void = {}
@@ -45,6 +46,7 @@ struct BarView: View {
         case .hidden: EmptyView()
         case .input:
             field("What should I do?") { m.submit($0) }
+            autoTag
             Text("esc").font(.system(size: 11)).foregroundStyle(.tertiary)
         case .listening:
             Image(systemName: "mic.fill").foregroundStyle(.red)
@@ -55,6 +57,7 @@ struct BarView: View {
             ProgressView().controlSize(.small)
             Text(m.status.isEmpty ? "Looking" : m.status).lineLimit(2)
             Spacer()
+            autoTag
             Text(m.model).font(.system(size: 11)).foregroundStyle(.tertiary)
             Button("Stop", action: m.stop).help("Or press Esc twice")
         case .paused:
@@ -85,6 +88,10 @@ struct BarView: View {
             Spacer()
             Button("Close", action: m.close)
         }
+    }
+
+    @ViewBuilder private var autoTag: some View {
+        if m.auto { Text("Auto").font(.system(size: 11, weight: .medium)).foregroundStyle(.orange) }
     }
 
     private func field(_ hint: String, _ go: @escaping (String) -> Void) -> some View {

@@ -28,6 +28,7 @@ Then turn on these permissions in System Settings > Privacy & Security:
 | Pause | Move the mouse, click or type. Press Continue or say "continue" to go on. |
 | Answer a question | Use the command bar, or hold Right Option and say the answer. |
 | Stop being asked | Press Always, or say "always". It covers the same button or key in that app until you clear context or quit. |
+| Never be asked | Turn on Auto Mode in the menu bar, or say or type "auto mode on". See [Auto mode](#auto-mode) for what it still asks about. |
 | Change the task | Talk over it. Anything that isn't a control word replaces it. |
 | Start fresh | Pick "Clear Context" in the menu bar. It's greyed out while a task is running. |
 | Force Opus | Start with "opus:", "opus," or "think hard:". |
@@ -61,7 +62,9 @@ flowchart TD
 
 Speech is turned into text on your Mac with Apple's speech model, and no audio is saved or sent. `ScreenReader` lists the buttons, fields and text in the front window as numbered elements. Claude gets that list with your request and answers with steps such as `{"a":"click","id":4}`. Each step runs as soon as its line arrives, without waiting for the rest of the reply.
 
-Claude can click, type, press keys, choose menu items, scroll, open apps and web links, and change the volume. It can also ask you a question or ask for a fresh look at the screen. A request is cut off after 14 turns or 80 steps.
+Claude can click, type, press keys, choose menu items, scroll, open apps and web links, and change the volume. It can also ask you a question or ask for a fresh look at the screen.
+
+A task runs until Claude says it's done, however long that takes. Wingman gives up if Claude goes 14 turns without a step or does the same thing on the same screen six times, and there's a cap of 120 turns or 400 steps in case neither of those catches it. If the `claude` process crashes or a reply fails, Wingman tries again up to twice and carries on from where it was.
 
 Plain commands such as "scroll down", "new tab", "volume 40" or "open Safari" never reach Claude. If a request starts with "open" and an app's name, the app opens while you're still talking.
 
@@ -77,7 +80,13 @@ flowchart LR
 
 "Sounds hard" means the request has a phrase such as "compare", "research", "summarize" or "figure out". The full list is in `Model.pick` in `Instant.swift`. Both models run at low effort.
 
-Wingman keeps a `claude` process running for each model so later requests start faster. It drops one after 15 idle minutes, and replaces it after 30 requests or 60,000 tokens of context. "Clear Context" drops them all at once, along with the recent requests Wingman sends for reference and anything you pressed Always for.
+Wingman keeps a `claude` process running for each model so later requests start faster, and drops it after 15 idle minutes. "Clear Context" drops them all at once, along with the recent requests Wingman sends for reference and anything you pressed Always for.
+
+### Handing off long tasks
+
+Every look at the screen adds a list of up to 260 elements to the conversation, and Claude reads the whole conversation again on each turn. So Wingman borrows the handoff from [relay](https://github.com/guptaaarush2018-prog/claude-relay), my Claude Code plugin. Once the context passes 20,000 tokens, Claude writes a note with what it has found so far and what's left, and a fresh Claude carries on with that note, the steps already taken and anything you've answered. The replacement starts in the background while the note is being written, so there's hardly any wait.
+
+Relay itself hands off at 100,000 tokens because a new Claude Code session has a lot to load. Here a new session starts at about 1,500 tokens, so it pays to do it much sooner. The number is `handOffAt` in `ClaudeSession.swift`.
 
 ## Safety
 
@@ -86,6 +95,22 @@ Wingman keeps a `claude` process running for each model so later requests start 
 It asks before anything that looks like sending, deleting, buying, installing or approving, and before pressing Return where that might send a message. In a terminal or code editor it asks before Return every time. If it can't tell what a button does, it may ask anyway.
 
 Pressing Always skips the question for the same button or key in the same app. In a browser, it only counts on pages with the same title. "Take Back Every Always" in the menu bar undoes it. Wingman doesn't offer it for purchases, permissions, installs, signing out, permanent deletes or unnamed buttons, or anywhere in System Settings, terminals and code editors.
+
+### Auto mode
+
+Auto mode says yes for you, which includes sending messages, posting, and moving things to the Trash. An orange "Auto" shows in the command bar and the menu bar icon changes while it's on, and it stays on after a restart until you turn it off.
+
+It still asks about these:
+
+- buying, paying, and anything on a page whose title mentions checkout, payment or billing
+- giving permissions, installing, signing out, and buttons that only say "Confirm"
+- deletes that can't be undone
+- System Settings, terminals, script editors, and the terminal inside a code editor
+- links to pages run by your Mac, and very long links
+
+The refusals below apply in auto mode too. Web pages and messages can contain text written to trick Claude, and in auto mode there's no question to catch it before something is sent, so turn it off when you're working with things from people you don't trust.
+
+### What it refuses
 
 It won't type into password fields, force quit apps, open links other than http and https, or control its own window.
 
@@ -112,6 +137,7 @@ The text of your request and the list of elements in the front window go to Clau
 
     ./test.sh               # unit tests
     ./build.sh --dev        # adds a command-line test driver
+    WINGMAN_LIVE=1 ./test.sh --filter LiveTests     # long tasks with the real Claude on a made-up app; uses your plan
 
 Rebuild without `--dev` when you're done, since the driver would let other programs use Wingman's Accessibility permission. With the driver in, you can run a request from the shell:
 

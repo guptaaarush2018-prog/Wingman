@@ -46,7 +46,7 @@ import WingmanCore
                         confirm: { q, kind in await self.askYes(q, kind) }, question: { q in await self.askText(q) },
                         emit: { e in Task { @MainActor in self.show(e) } })
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "cursorarrow.rays", accessibilityDescription: "Wingman")
+        setAuto(UserDefaults.standard.bool(forKey: "auto"))
         let menu = NSMenu(); menu.delegate = self; item.menu = menu
         wire()
         registerHotKey()
@@ -96,6 +96,9 @@ import WingmanCore
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let ask = menu.addItem(withTitle: "Ask Wingman (⌃⌥Space)", action: #selector(toggle), keyEquivalent: ""); ask.target = self
+        let auto = menu.addItem(withTitle: "Auto Mode", action: #selector(flipAuto), keyEquivalent: ""); auto.target = self
+        auto.state = runner.auto ? .on : .off
+        auto.toolTip = "Says yes for you, except to money, permissions, accounts, permanent deletes, System Settings and terminals"
         // No action greys it out: a running task still needs its conversation.
         menu.addItem(withTitle: "Clear Context", action: control == nil ? #selector(clearContext) : nil, keyEquivalent: "").target = self
         if runner.allowsAny {
@@ -109,6 +112,22 @@ import WingmanCore
         }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Wingman", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    }
+
+    @objc private func flipAuto() { changeAuto(!runner.auto) }
+
+    /// A question that is already up stays up; this counts from the next step.
+    private func changeAuto(_ on: Bool) {
+        setAuto(on)
+        UserDefaults.standard.set(on, forKey: "auto")
+        if control == nil { bar.show(.message(on ? "Auto mode is on. I'll still ask about money, permissions and permanent deletes." : "Auto mode is off."), hideAfter: 3) }
+    }
+
+    func setAuto(_ on: Bool) {
+        runner.auto = on; bar.model.auto = on
+        item.button?.image = NSImage(systemSymbolName: on ? "cursorarrow.motionlines" : "cursorarrow.rays",
+                                     accessibilityDescription: on ? "Wingman, auto mode on" : "Wingman")
+        log("auto \(on)")
     }
 
     @objc private func askAgain() { runner.askAgain(); log("asking again") }
@@ -153,6 +172,11 @@ import WingmanCore
 
     func start(_ request: String) {
         guard control == nil else { return }
+        switch Spoken.parse(request) {
+        case .autoOn: changeAuto(true); return
+        case .autoOff: changeAuto(false); return
+        default: break
+        }
         guard AXIsProcessTrusted() else {
             bar.show(.message("Turn on Wingman in System Settings > Privacy & Security > Accessibility, then try again.")); log("no accessibility"); return
         }
@@ -258,7 +282,10 @@ import WingmanCore
 
     private func said(_ text: String) async {
         let short = Spoken.parse(text)
-        if waitingYes != nil {
+        if short == .autoOn || short == .autoOff {
+            changeAuto(short == .autoOn)
+            if control != nil { backToTask() }
+        } else if waitingYes != nil {
             switch short {
             case .yes: settleYes(.yes)
             case .always: settleYes(.always)   // counts as a plain yes when Always isn't on offer
@@ -324,6 +351,7 @@ import WingmanCore
         switch e {
         case .thinking(let m): bar.model.model = m.name
         case .doing(let s), .caption(let s), .refused(let s): bar.model.status = s
+        case .accepted, .handedOff: break
         case .paused: bar.show(.paused)
         case .resumed: bar.show(.working)
         case .finished(let t):
