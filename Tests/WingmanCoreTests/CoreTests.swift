@@ -59,6 +59,8 @@ final class FakeHands: Hands, @unchecked Sendable {
     var done: [Action] = []
     var contexts: (Action) -> GateContext = { _ in GateContext(app: "TextEdit", bundleID: "com.apple.TextEdit", target: Element(id: 1, role: "button", label: "Bold")) }
     var onPerform: (Action, RunControl) throws -> Void = { _, _ in }
+    var began = 0
+    func begin() async { began += 1 }
     func snapshot(image: Bool) async -> Snapshot { Snapshot(app: "TextEdit", bundleID: "com.apple.TextEdit", window: "Untitled", elements: []) }
     func context(for action: Action, typed: String) async -> GateContext { var c = contexts(action); c.typed = typed; return c }
     func perform(_ action: Action, control: RunControl) async throws { try onPerform(action, control); done.append(action) }
@@ -182,5 +184,36 @@ private let send: (Action) -> GateContext = { _ in GateContext(app: "Mail", bund
         let b = Element(id: 1, role: "button", label: "All Clear")
         #expect(Gate.judge(.click(id: 1, kind: .left), GateContext(app: "Calculator", bundleID: "com.apple.calculator", target: b)) == .allow)
         #expect(Gate.judge(.click(id: 1, kind: .left), GateContext(app: "Notes", bundleID: "com.apple.Notes", target: b)) != .allow)
+    }
+}
+
+@Suite struct EarlyTests {
+    let apps = ["notes": "Notes", "mail": "Mail", "google chrome": "Google Chrome", "system settings": "System Settings", "calculator": "Calculator"]
+    func name(_ s: String) -> String? { Early.app(in: s, apps: apps).map { $0.name + ($0.sure ? "!" : "?") } }
+
+    @Test func opensOnceTheNameIsClear() {
+        #expect(name("Open notes") == "Notes?")
+        #expect(name("Open Notes and") == "Notes!")
+        #expect(name("Open Notes, write") == "Notes!")
+        #expect(name("Hey Claude, open the calculator and add") == "Calculator!")
+        #expect(name("Launch Google Chrome then") == "Google Chrome!")
+        #expect(name("Open settings and") == "System Settings!")
+    }
+    @Test func waitsOrStaysOut() {
+        #expect(name("Open") == nil)
+        #expect(name("Open mail settings") == nil)
+        #expect(name("Open notes folder") == nil)
+        #expect(name("Don't open notes") == nil)
+        #expect(name("Delete the notes") == nil)
+        #expect(name("Write open notes") == nil)
+    }
+    @Test func spokenCommasStillCountAsInstant() {
+        #expect(Instant.parse("Hey Claude, open Notes, please.", apps: apps, browserInFront: false) == [.open(app: "Notes")])
+        #expect(Instant.parse("Please scroll down.", apps: apps, browserInFront: false) == [.scroll(.down, pages: 0.8, id: nil)])
+    }
+    @Test func everyRequestStartsFromTheFrontApp() async {
+        let h = FakeHands(), b = FakeBrain([#"{"a":"done"}"#])
+        _ = await go("scroll down", h, b); _ = await go("do the thing", h, b)
+        #expect(h.began == 2)
     }
 }

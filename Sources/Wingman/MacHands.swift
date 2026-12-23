@@ -71,6 +71,18 @@ final class MacHands: Hands, @unchecked Sendable {
         await on { [self] in readyAt = Date() }
     }
 
+    func begin() async {
+        await on { [self] in
+            let pid = Self.front?.processIdentifier ?? 0
+            if pid != expectedPid { expectedPid = pid; readyAt = .distantPast }
+        }
+    }
+
+    #if DEV
+    /// Which app macOS says is at this point.
+    func pidAt(_ p: CGPoint) async -> pid_t? { await on { [self] in hit(p)?.pid } }
+    #endif
+
     func snapshot(image: Bool) async -> Snapshot {
         var snap: Snapshot = await on { [self] in
             guard let app = Self.front else { return Snapshot(app: "none", bundleID: "", window: "", elements: []) }

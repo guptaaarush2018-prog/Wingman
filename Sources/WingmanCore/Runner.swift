@@ -9,6 +9,8 @@ public enum HandsError: Error, LocalizedError, Equatable {
 
 /// Reads and acts on the Mac. The app has a real one and a dry-run one; tests use a fake.
 public protocol Hands: AnyObject, Sendable {
+    /// A new request starts with whatever app is in front now, not the one the last request ended in.
+    func begin() async
     func snapshot(image: Bool) async -> Snapshot
     func context(for action: Action, typed: String) async -> GateContext
     func perform(_ action: Action, control: RunControl) async throws
@@ -53,6 +55,7 @@ public final class Runner: @unchecked Sendable {
         defer { if control.state == .stopped { history.append("\(request) (stopped partway)") } }
         defer { if r.actions > 0 { emit(.timing(first: r.first ?? 0, total: Date().timeIntervalSince(r.start), actions: r.actions)) } }
 
+        await hands.begin()
         let front = await hands.context(for: .scroll(.down, pages: 0, id: nil), typed: "")
         if let quick = Instant.parse(request, apps: apps(), browserInFront: Gate.browser(front.bundleID.lowercased())) {
             for a in quick {

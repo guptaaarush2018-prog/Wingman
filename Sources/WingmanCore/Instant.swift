@@ -2,13 +2,23 @@ import Foundation
 
 /// Plain commands that need no thinking, so they skip Claude.
 public enum Instant {
-    /// `apps` maps lowercase app names to their proper names. Returns nil when Claude should handle it.
-    public static func parse(_ request: String, apps: [String: String], browserInFront: Bool) -> [Action]? {
+    /// Lowercase, without the polite words around it.
+    static func plain(_ request: String) -> String {
         var s = request.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         s = s.trimmingCharacters(in: CharacterSet(charactersIn: ".!?"))
-        for p in ["please ", "can you ", "could you ", "claude ", "hey claude ", "now "] where s.hasPrefix(p) { s.removeFirst(p.count) }
-        for p in [" please", " for me", " now"] where s.hasSuffix(p) { s.removeLast(p.count) }
+        // Speech adds commas: "Hey Claude, open Notes, please."
+        for p in ["hey claude", "claude", "please", "can you", "could you", "now"] {
+            for q in [p + " ", p + ", "] where s.hasPrefix(q) { s.removeFirst(q.count) }
+        }
+        for p in ["please", "for me", "now"] {
+            for q in [", " + p, " " + p] where s.hasSuffix(q) { s.removeLast(q.count) }
+        }
+        return s
+    }
 
+    /// `apps` maps lowercase app names to their proper names. Returns nil when Claude should handle it.
+    public static func parse(_ request: String, apps: [String: String], browserInFront: Bool) -> [Action]? {
+        let s = plain(request)
         if let fixed = fixed[s] { return fixed }
         if browserInFront, let page = browser[s] { return page }
 

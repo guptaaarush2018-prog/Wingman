@@ -2,24 +2,49 @@
 import AppKit
 import WingmanCore
 
-/// Test-only: `open Wingman.app --args --run "request" --run "request" --log /path [--dry] [--dump]`
+/// Test-only. `open Wingman.app --args --log /path` and any of:
+///   --run "text"            a typed request; can repeat
+///   --over f.aiff           says this over the last --run, once it has done its first step
+///   --esc                   presses Esc twice during the last --run, after its first step
+///   --hear f.aiff [--act]   a spoken one; --act carries it out
+///   --idle 20               waits until nobody has touched the Mac for this many seconds before each
+///   --dump [--app X] [--private X --title T]   what Claude sees
+///   --cursor                shows the cursor and the bar for a few seconds and checks they don't block clicks
+///   --brain, --dry, --image
 @MainActor enum DevDriver {
     static func start(_ d: AppDelegate) -> Bool {
         let a = CommandLine.arguments
         func values(_ k: String) -> [String] { a.indices.filter { a[$0] == k && $0 + 1 < a.count }.map { a[$0 + 1] } }
         let runs = values("--run")
-        guard let path = values("--log").first, !runs.isEmpty || a.contains("--dump") || a.contains("--brain") || a.contains("--hear") else { return false }
+        guard let path = values("--log").first, !runs.isEmpty || a.contains("--dump") || a.contains("--brain") || a.contains("--hear") || a.contains("--cursor") else { return false }
         FileManager.default.createFile(atPath: path, contents: nil)
         let file = FileHandle(forWritingAtPath: path)!
         let t0 = Date()
-        d.log = { s in file.write(Data(String(format: "%7.2f  %@\n", Date().timeIntervalSince(t0), s).utf8)) }
+        var acted = false
+        d.log = { s in
+            if s.hasPrefix("doing(") { acted = true }
+            file.write(Data(String(format: "%7.2f  %@\n", Date().timeIntervalSince(t0), s).utf8))
+        }
+        let wait = values("--idle").first.flatMap(Double.init) ?? 0
+        // Don't take the screen from someone who is using it.
+        func idle() async {
+            let any = CGEventType(rawValue: ~0)!
+            while CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: any) < wait { try? await Task.sleep(for: .milliseconds(500)) }
+        }
         d.unattended = true
         d.log("accessibility \(AXIsProcessTrusted()) watch \(d.watch.start()) pictures \(CGPreflightScreenCaptureAccess()) front \(MacHands.front?.localizedName ?? "-")")
         Task {
+            let before = MacHands.front
             if a.contains("--brain") { await brainCheck(d) }
+            if a.contains("--cursor") { await idle(); await cursorCheck(d) }
             for f in values("--hear") {
+                if a.contains("--act") {
+                    try? await d.listener.prepare(); d.brain.warm(.sonnet); try? await Task.sleep(for: .seconds(4)); await idle()
+                    d.log("SPEAK \(f)")
+                    do { try await d.talk(playing: URL(fileURLWithPath: f)) } catch { d.log("speech ERROR \(error)") }
+                    await finish(d); await after(d); continue
+                }
                 do { try await d.listener.hear(URL(fileURLWithPath: f)) } catch { d.log("speech ERROR \(error)"); continue }
-                if a.contains("--act") { await d.finishTalk(); await finish(d); continue }
                 let t = Date(), words = (try? await d.listener.finish()) ?? "(failed)"
                 d.log(String(format: "text %.2f s after the last word: ", Date().timeIntervalSince(t)) + words)
             }
@@ -37,23 +62,57 @@ import WingmanCore
                 }
             }
             if !runs.isEmpty { d.brain.warm(.sonnet); try? await Task.sleep(for: .seconds(6)) }
-            let before = MacHands.front, wait = values("--idle").first.flatMap(Double.init) ?? 0
-            for r in runs {
-                // Don't take the screen from someone who is using it.
-                let any = CGEventType(rawValue: ~0)!
-                while CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: any) < wait { try? await Task.sleep(for: .milliseconds(500)) }
+            if values("--over").first != nil { try? await d.listener.prepare() }
+            for (i, r) in runs.enumerated() {
+                await idle()
                 d.brain.warm(.sonnet)
                 d.log("REQUEST \(r)")
+                acted = false
                 d.start(r)
-                await finish(d)
-                try? await Task.sleep(for: .milliseconds(400))
-                let s = await d.hands.snapshot(image: false)
-                if ["TextEdit", "Calculator", "Finder"].contains(s.app) { d.log("AFTER " + s.describe().prefix(700)) } else { d.log("AFTER \(s.app)") }
+                if i == runs.count - 1, a.contains("--esc") || values("--over").first != nil {
+                    while !acted, d.control != nil { try? await Task.sleep(for: .milliseconds(10)) }
+                    try? await Task.sleep(for: .milliseconds(300))
+                    if d.control == nil { d.log("ended before the cut-in") }
+                    if a.contains("--esc") {
+                        d.log("ESC ESC")
+                        for down in [true, false, true, false] {
+                            CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: down)?.post(tap: .cghidEventTap)
+                            try? await Task.sleep(for: .milliseconds(60))
+                        }
+                    }
+                    if let f = values("--over").first {
+                        d.log("SPEAK \(f)")
+                        do { try await d.talk(playing: URL(fileURLWithPath: f)) } catch { d.log("speech ERROR \(error)") }
+                    }
+                }
+                await finish(d); await after(d)
             }
-            if !runs.isEmpty { before?.activate() }
+            if !runs.isEmpty || a.contains("--act") || a.contains("--cursor") { before?.activate() }
             d.log("END"); NSApp.terminate(nil)
         }
         return true
+    }
+
+    private static func after(_ d: AppDelegate) async {
+        try? await Task.sleep(for: .milliseconds(400))
+        let s = await d.hands.snapshot(image: false)
+        if ["TextEdit", "Calculator", "Finder"].contains(s.app) { d.log("AFTER " + s.describe().prefix(700)) } else { d.log("AFTER \(s.app)") }
+    }
+
+    /// Points at the middle of the Calculator window and asks macOS what is there with and without the cursor on top.
+    private static func cursorCheck(_ d: AppDelegate) async {
+        try? await d.hands.perform(.open(app: "Calculator"), control: RunControl())
+        guard let app = MacHands.front, let f = AXUIElementCreateApplication(app.processIdentifier).element("AXFocusedWindow")?.frame else { d.log("no window"); return }
+        let p = CGPoint(x: f.midX, y: f.midY)
+        let without = await d.hands.pidAt(p)
+        d.bar.model.status = "Click Equals"; d.bar.model.model = "Sonnet"; d.bar.show(.working)
+        d.cursor.point(p)
+        try? await Task.sleep(for: .milliseconds(500))
+        let with = await d.hands.pidAt(p)
+        d.log("CURSOR at \(p) window \(f); app \(app.processIdentifier), hit without \(without ?? 0), with \(with ?? 0)")
+        try? await Task.sleep(for: .seconds(4))
+        d.cursor.hide(after: 0); d.bar.show(.hidden)
+        try? await Task.sleep(for: .milliseconds(400))
     }
 
     /// Nobody is here to press Continue, so a pause ends the run.
