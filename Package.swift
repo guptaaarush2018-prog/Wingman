@@ -7,7 +7,7 @@ let dev = Context.environment["WINGMAN_DEV"] == "1"
 
 let package = Package(
     name: "Wingman",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS("27.0")],
     targets: [
         .target(name: "WingmanCore", swiftSettings: [.swiftLanguageMode(.v5)]),
         .executableTarget(name: "Wingman", dependencies: ["WingmanCore"],

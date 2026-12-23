@@ -15,7 +15,7 @@ Commands like "scroll down" and "open Safari" don't go to Claude at all. Sonnet 
 ## Build and test
 
     ./build.sh --run                              # installs ~/Applications/Wingman.app
-    swift test --scratch-path .build/test
+    ./test.sh
     ./build.sh --dev                              # adds the test driver below; rebuild without it afterwards
     open -n ~/Applications/Wingman.app --args --run "open Notes" --log /tmp/wingman.log [--dry] [--dump]
 

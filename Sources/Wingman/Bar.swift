@@ -2,11 +2,12 @@ import AppKit
 import SwiftUI
 
 @MainActor final class BarModel: ObservableObject {
-    enum Mode: Equatable { case hidden, input, working, paused, confirm(String), question(String), message(String) }
+    enum Mode: Equatable { case hidden, input, listening, working, paused, confirm(String), question(String), message(String) }
     @Published var mode: Mode = .hidden
     @Published var text = ""
     @Published var status = ""
     @Published var model = ""
+    @Published var heard = ""
     var submit: (String) -> Void = { _ in }
     var stop: () -> Void = {}
     var resume: () -> Void = {}
@@ -44,6 +45,11 @@ struct BarView: View {
         case .input:
             field("What should I do?") { m.submit($0) }
             Text("esc").font(.system(size: 11)).foregroundStyle(.tertiary)
+        case .listening:
+            Image(systemName: "mic.fill").foregroundStyle(.red)
+            Text(m.heard.isEmpty ? "Listening" : m.heard).foregroundStyle(m.heard.isEmpty ? .secondary : .primary)
+                .lineLimit(4).truncationMode(.head).fixedSize(horizontal: false, vertical: true)
+            Spacer()
         case .working:
             ProgressView().controlSize(.small)
             Text(m.status.isEmpty ? "Looking" : m.status).lineLimit(2)

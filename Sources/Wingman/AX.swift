@@ -73,19 +73,21 @@ enum AX {
                        selected: on, frame: rect(v[5], v[6]) ?? .zero)
     }
 
-    /// Up to a few words of text from inside an element.
+    /// Up to a few words of text from inside an element. Icon names only count when there is no text.
     static func innerText(_ root: AXUIElement) -> String {
-        var parts: [String] = [], queue = [root], seen = 0
+        var parts: [String] = [], icons: [String] = [], queue = [root], seen = 0
         while !queue.isEmpty, seen < 14, parts.count < 4 {
             let e = queue.removeFirst(); seen += 1
             let v = e.many(["AXRole", "AXValue", "AXTitle", "AXDescription", "AXChildren"])
             if seen > 1 {
                 let t = [v[1] as? String, v[2] as? String, v[3] as? String].compactMap { $0 }.first { !$0.isEmpty }
-                if let t, !parts.contains(t) { parts.append(String(t.prefix(80))) }
+                if let t, !parts.contains(t) {
+                    if v[0] as? String == "AXImage" { icons.append(String(t.prefix(80))) } else { parts.append(String(t.prefix(80))) }
+                }
             }
             queue += (v[4] as? [AXUIElement] ?? []).prefix(8)
         }
-        return parts.joined(separator: ", ")
+        return (parts.isEmpty ? Array(icons.prefix(1)) : parts).joined(separator: ", ")
     }
 
     static func shortRole(_ r: String, _ sub: String) -> String {

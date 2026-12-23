@@ -159,6 +159,7 @@ public enum Gate {
         if kind == .right { return .allow }           // only opens a menu; its items are judged when clicked
         let ask = Verdict.confirm("Click \(name(t, "an unnamed \(t.role)")) in \(app)?")
         if t.isTextInput { return .allow }
+        if bundle == "com.apple.calculator" { return .allow }   // "All Clear" only resets a sum
         if scripting.contains(bundle) || terminals.contains(bundle) { return ask }
         if settings, ["button", "checkbox", "switch", "radio", "popup", "menuitem"].contains(t.role) { return ask }
         let words = t.label.split(separator: " ").count

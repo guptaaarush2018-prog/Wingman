@@ -48,6 +48,7 @@ final class MacHands: Hands, @unchecked Sendable {
     private var last = Snapshot(app: "", bundleID: "", window: "", elements: [])
     private var expectedPid: pid_t = 0
     private var woken = Set<pid_t>()
+    private var readyAt = Date.distantPast
 
     init(apps: AppIndex, dryRun: Bool = false) { self.apps = apps; self.dryRun = dryRun }
 
@@ -64,9 +65,18 @@ final class MacHands: Hands, @unchecked Sendable {
         return NSWorkspace.shared.menuBarOwningApplication.flatMap { $0.processIdentifier == getpid() ? nil : $0 }
     }
 
+    /// Reads the screen a moment early, while the last words are still being turned into text.
+    func prefetch() async {
+        _ = await snapshot(image: false)
+        await on { [self] in readyAt = Date() }
+    }
+
     func snapshot(image: Bool) async -> Snapshot {
         var snap: Snapshot = await on { [self] in
             guard let app = Self.front else { return Snapshot(app: "none", bundleID: "", window: "", elements: []) }
+            let fresh = Date().timeIntervalSince(readyAt) < 1.5 && app.processIdentifier == expectedPid
+            readyAt = .distantPast
+            if fresh { return last }
             wake(app)
             var r = ScreenReader().read(app)
             // Web pages and Electron apps build their list only once asked, so give them a moment.

@@ -82,7 +82,7 @@ public enum Model: String, CaseIterable, Sendable {
             return (.opus, String(s.dropFirst(p.count)).trimmingCharacters(in: .whitespaces))
         }
         let hard = ["figure out", "compare", "research", "organize", "organise", "reorganize", "plan ", "summarize", "summarise",
-                    "clean up", "sort through", "find the best", "work out", "troubleshoot"]
+                    "clean up", "sort through", "find the best", "troubleshoot"]
         let l = s.lowercased()
         return (hard.contains(where: l.contains) || l.split(separator: " ").count > 45 ? .opus : .sonnet, s)
     }

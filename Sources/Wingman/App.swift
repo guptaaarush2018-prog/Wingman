@@ -14,7 +14,7 @@ import WingmanCore
 
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var item: NSStatusItem!
-    let bar = Bar(), watch = InputWatch(), index = AppIndex()
+    let bar = Bar(), watch = InputWatch(), index = AppIndex(), listener = Listener()
     let brain = ClaudeBrain(workDir: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appending(path: "Wingman/session"))
     private(set) var hands: MacHands!
     private(set) var runner: Runner!
@@ -22,6 +22,8 @@ import WingmanCore
     private var waitingYes: CheckedContinuation<Bool, Never>?
     private var waitingReply: CheckedContinuation<String?, Never>?
     private var hotKey: EventHotKeyRef?
+    /// When the talk key went down, and what the bar showed before that.
+    private var talkStart: Date?, beforeTalk = BarModel.Mode.hidden
     var log: (String) -> Void = { _ in }
     /// Dev runs answer every question with no.
     var unattended = false
@@ -43,12 +45,15 @@ import WingmanCore
         wire()
         registerHotKey()
         Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
-            MainActor.assumeIsolated { if self.control == nil { self.brain.tidy() } }
+            MainActor.assumeIsolated {
+                if self.control == nil { self.brain.tidy() }
+                if AXIsProcessTrusted() { _ = self.watch.start() }
+            }
         }
         #if DEV
         if DevDriver.start(self) { return }
         #endif
-        if !AXIsProcessTrusted() {
+        if AXIsProcessTrusted() { _ = watch.start() } else {
             _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
         }
     }
@@ -64,6 +69,13 @@ import WingmanCore
         bar.model.close = { [weak self] in
             guard let self else { return }
             if self.waitingReply != nil { self.settleReply(nil) } else { self.bar.show(.hidden) }
+        }
+        listener.hints = { [index] in Array(index.names.values) }
+        listener.onWords = { [weak self] in self?.bar.model.heard = $0 }
+        watch.onTalk = { [weak self] down in
+            MainActor.assumeIsolated {
+                switch down { case true?: self?.talkDown(); case false?: self?.talkUp(); case nil: self?.talkOff() }
+            }
         }
         watch.isOurs = { [weak self] p in MainActor.assumeIsolated { self?.bar.contains(p) ?? false } }
         watch.onStop = { [weak self] in MainActor.assumeIsolated { self?.stop() } }
@@ -127,7 +139,7 @@ import WingmanCore
             bar.show(.message("I can't watch for Esc and your mouse, so I won't start. Quit and reopen Wingman.")); log("no input watch"); return
         }
         let c = RunControl(); control = c
-        bar.model.status = ""; bar.model.model = ""
+        bar.model.status = "“\(request)”"; bar.model.model = ""
         bar.show(.working)
         Task {
             // Let the panel hand the keyboard back first.
@@ -137,7 +149,72 @@ import WingmanCore
         }
     }
 
+    // MARK: talking
+
+    private func talkDown() {
+        guard talkStart == nil else { return }
+        talkStart = Date(); beforeTalk = bar.model.mode
+        // Talking over a running task holds it still until we know what was said.
+        if waitingYes == nil, waitingReply == nil { control?.pause() }
+        bar.model.heard = ""; bar.show(.listening)
+        let brain = brain
+        Task.detached { brain.tidy(); brain.warm(.sonnet) }
+        Task {
+            do { try await listener.start() }
+            catch { talkStart = nil; listener.cancel(); bar.show(.message(error.localizedDescription), hideAfter: 12) }
+        }
+    }
+
+    /// Drops what was said and puts things back as they were.
+    private func talkOff() {
+        guard talkStart != nil else { return }
+        talkStart = nil; listener.cancel(); backToTask()
+    }
+
+    private func backToTask() {
+        guard let c = control else { bar.show(.hidden); return }
+        if waitingYes != nil || waitingReply != nil || beforeTalk == .paused { bar.show(beforeTalk) }
+        else { c.resume(); bar.show(.working) }
+    }
+
+    private func talkUp() {
+        guard let t = talkStart else { return }
+        if Date().timeIntervalSince(t) < 0.3 { talkOff(); return }
+        talkStart = nil
+        Task { await self.finishTalk() }
+    }
+
+    func finishTalk() async {
+        let t = Date()
+        async let early: Void = control == nil ? hands.prefetch() : ()
+        do {
+            let text = try await listener.finish()
+            await early
+            log(String(format: "heard in %.2f s: ", Date().timeIntervalSince(t)) + text)
+            await said(text)
+        } catch { log("speech: \(error)"); bar.show(.message("I couldn't hear that: \(error.localizedDescription)"), hideAfter: 8) }
+    }
+
+    private func said(_ text: String) async {
+        let short = Spoken.parse(text)
+        if waitingYes != nil {
+            switch short { case .yes: settleYes(true); case .no: settleYes(false); case .stop: stop(); default: backToTask() }
+        } else if waitingReply != nil {
+            if short == .stop { stop() } else if text.isEmpty { backToTask() } else { settleReply(text) }
+        } else if let c = control {
+            if short == .stop { stop(); return }
+            if short == .resume { c.resume(); bar.show(.working); return }
+            if text.isEmpty { backToTask(); return }
+            c.stop(); brain.interrupt()
+            for _ in 0..<100 where control != nil { try? await Task.sleep(for: .milliseconds(20)) }
+            start(text)
+        } else if text.isEmpty { bar.show(.message("I didn't hear anything."), hideAfter: 2) }
+        else if short == .stop || short == .no { bar.show(.hidden) }
+        else { start(text) }
+    }
+
     func stop() {
+        if talkStart != nil { talkStart = nil; listener.cancel(); if control == nil { bar.show(.hidden) } }
         guard let c = control, c.stop() else { return }
         brain.interrupt()
         settleYes(false); settleReply(nil)
@@ -169,6 +246,8 @@ import WingmanCore
 
     private func show(_ e: RunEvent) {
         log("\(e)")
+        // The bar shows what is being heard until the key is let go.
+        if talkStart != nil { return }
         switch e {
         case .thinking(let m): bar.model.model = m.name
         case .doing(let s), .caption(let s), .refused(let s): bar.model.status = s

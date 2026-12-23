@@ -49,6 +49,8 @@ public final class Runner: @unchecked Sendable {
     public func run(_ request: String, control: RunControl) async {
         var r = Run()
         var last: String?
+        // Kept so "no, the other one" makes sense after cutting in.
+        defer { if control.state == .stopped { history.append("\(request) (stopped partway)") } }
         defer { if r.actions > 0 { emit(.timing(first: r.first ?? 0, total: Date().timeIntervalSince(r.start), actions: r.actions)) } }
 
         let front = await hands.context(for: .scroll(.down, pages: 0, id: nil), typed: "")

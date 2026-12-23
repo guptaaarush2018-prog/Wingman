@@ -164,3 +164,23 @@ private let send: (Action) -> GateContext = { _ in GateContext(app: "Mail", bund
         #expect(b.asked.last!.contains("OWNER: blue"))
     }
 }
+
+@Suite struct SpokenTests {
+    @Test func onlyWholePhrasesCount() {
+        #expect(Spoken.parse("Yes.") == .yes)
+        #expect(Spoken.parse("No, don’t!") == .no)
+        #expect(Spoken.parse("Never mind.") == .stop)
+        #expect(Spoken.parse("Keep going") == .resume)
+        #expect(Spoken.parse("Yes, but change the title first") == nil)
+        #expect(Spoken.parse("Stop the music") == nil)
+        #expect(Spoken.parse("") == nil)
+    }
+}
+
+@Suite struct CalculatorTests {
+    @Test func clearingASumNeedsNoYes() {
+        let b = Element(id: 1, role: "button", label: "All Clear")
+        #expect(Gate.judge(.click(id: 1, kind: .left), GateContext(app: "Calculator", bundleID: "com.apple.calculator", target: b)) == .allow)
+        #expect(Gate.judge(.click(id: 1, kind: .left), GateContext(app: "Notes", bundleID: "com.apple.Notes", target: b)) != .allow)
+    }
+}
