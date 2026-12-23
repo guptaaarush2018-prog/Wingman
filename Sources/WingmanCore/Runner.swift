@@ -1,0 +1,199 @@
+import Foundation
+
+public enum HandsError: Error, LocalizedError, Equatable {
+    case failed(String)
+    /// The user stopped or paused halfway through.
+    case interrupted
+    public var errorDescription: String? { if case .failed(let s) = self { return s }; return "interrupted" }
+}
+
+/// Reads and acts on the Mac. The app has a real one and a dry-run one; tests use a fake.
+public protocol Hands: AnyObject, Sendable {
+    func snapshot(image: Bool) async -> Snapshot
+    func context(for action: Action, typed: String) async -> GateContext
+    func perform(_ action: Action, control: RunControl) async throws
+}
+
+public enum RunEvent: Sendable {
+    case thinking(Model)
+    case doing(String)
+    case caption(String)
+    case refused(String)
+    case paused, resumed
+    case finished(String?)
+    case stopped
+    case failed(String)
+    case timing(first: TimeInterval, total: TimeInterval, actions: Int)
+}
+
+public final class Runner: @unchecked Sendable {
+    private let hands: Hands, brain: Brain
+    private let apps: @Sendable () -> [String: String]
+    private let confirm: @Sendable (String) async -> Bool
+    private let question: @Sendable (String) async -> String?
+    private let emit: @Sendable (RunEvent) -> Void
+    private var history: [String] = []
+    public var maxTurns = 14, maxActions = 80
+
+    public init(hands: Hands, brain: Brain, apps: @escaping @Sendable () -> [String: String],
+                confirm: @escaping @Sendable (String) async -> Bool,
+                question: @escaping @Sendable (String) async -> String?,
+                emit: @escaping @Sendable (RunEvent) -> Void) {
+        self.hands = hands; self.brain = brain; self.apps = apps
+        self.confirm = confirm; self.question = question; self.emit = emit
+    }
+
+    private struct Run { var typed = ""; var actions = 0; var start = Date(); var first: TimeInterval?; var log: [String] = [] }
+    private enum Step { case next, replan, stopped }
+
+    public func run(_ request: String, control: RunControl) async {
+        var r = Run()
+        var last: String?
+        defer { if r.actions > 0 { emit(.timing(first: r.first ?? 0, total: Date().timeIntervalSince(r.start), actions: r.actions)) } }
+
+        let front = await hands.context(for: .scroll(.down, pages: 0, id: nil), typed: "")
+        if let quick = Instant.parse(request, apps: apps(), browserInFront: Gate.browser(front.bundleID.lowercased())) {
+            for a in quick {
+                switch await step(a, &r, control) {
+                case .next: continue
+                case .stopped: emit(.stopped); return
+                case .replan:
+                    if control.state == .paused { _ = await control.settled() }
+                    if control.state == .stopped { emit(.stopped) } else { emit(.finished(r.log.last)) }
+                    return
+                }
+            }
+            history.append(request); emit(.finished(nil)); return
+        }
+
+        var (model, task) = Model.pick(request)
+        var image = false, firstTurn = true
+        for _ in 0..<maxTurns {
+            if await control.settled() == .stopped { emit(.stopped); return }
+            let snap = await hands.snapshot(image: image)
+            emit(.thinking(model))
+            let text = firstTurn ? Prompt.first(task, snap, history: history) : Prompt.next(task, snap, log: r.log)
+            r.log = []; image = false; firstTurn = false
+            var stream = ActionStream()
+            var again = false, finished = false, produced = false
+
+            do {
+                reply: for try await piece in brain.ask(text, model: model, pngBase64: snap.pngBase64) {
+                    if control.state != .running { again = true; brain.interrupt(); break reply }
+                    for json in stream.feed(piece) {
+                        guard let actions = try? Action.parse(json) else {
+                            r.log.append("not understood: \(json.prefix(120))"); again = true; continue
+                        }
+                        for a in actions {
+                            produced = true
+                            switch a {
+                            case .done(let t): last = t; finished = true; break reply
+                            case .look(let img): image = img; again = true; break reply
+                            case .escalate:
+                                if model == .opus { continue }
+                                model = .opus; firstTurn = true; again = true; break reply
+                            case .say(let t): emit(.caption(t))
+                            case .ask(let q):
+                                guard let answer = await question(q) else { control.stop(); emit(.stopped); return }
+                                r.log.append("You asked: \(q)\nOWNER: \(answer)"); again = true; break reply
+                            default:
+                                switch await step(a, &r, control) {
+                                case .next: break
+                                case .replan: again = true; brain.interrupt(); break reply
+                                case .stopped: brain.interrupt(); emit(.stopped); return
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch {
+                if control.state == .stopped { emit(.stopped); return }
+                emit(.failed(error.localizedDescription)); return
+            }
+
+            if control.state == .stopped { emit(.stopped); return }
+            if finished {
+                // A step that failed in the same reply means "done" was written too early.
+                if r.log.isEmpty { history.append(task); emit(.finished(last)); return }
+                continue
+            }
+            if control.state == .paused {
+                emit(.paused)
+                if await control.settled() == .stopped { emit(.stopped); return }
+                emit(.resumed)
+                r.log.append("The owner took over for a moment, then let you go on. The screen may have changed.")
+                continue
+            }
+            if !again {
+                if !produced { emit(.failed("Claude gave no steps for that.")); return }
+                if r.log.isEmpty { history.append(task); emit(.finished(last)); return }
+            }
+            if r.actions >= maxActions { break }
+        }
+        emit(.failed("I stopped after \(r.actions) steps without finishing."))
+    }
+
+    private func step(_ action: Action, _ r: inout Run, _ control: RunControl) async -> Step {
+        if case .wait(let ms) = action { try? await Task.sleep(for: .milliseconds(ms)); return after(control) }
+        switch control.state { case .stopped: return .stopped; case .paused: return .replan; case .running: break }
+        guard r.actions < maxActions else { r.log.append("Step limit reached."); return .replan }
+
+        var context = await hands.context(for: action, typed: r.typed)
+        var verdict = Gate.judge(action, context)
+        if case .confirm(let why) = verdict {
+            guard await confirm(why) else {
+                if control.state == .stopped { return .stopped }
+                emit(.refused("Skipped: \(why)"))
+                r.log.append("The owner said no to: \(why) Don't try it another way.")
+                return .replan
+            }
+            if control.state == .stopped { return .stopped }
+            // The screen may have moved on while the question was up, so the yes only covers the same thing.
+            context = await hands.context(for: action, typed: r.typed)
+            verdict = Gate.judge(action, context)
+            if verdict == .confirm(why) { verdict = .allow }
+            else if verdict != .allow { r.log.append("The screen changed while asking."); return .replan }
+        }
+        if case .deny(let why) = verdict {
+            emit(.refused(why)); r.log.append("Refused: \(why)"); return .replan
+        }
+        // Last look at the switch: a stop during the checks above must win.
+        guard control.state == .running else { return after(control) }
+
+        emit(.doing(Self.caption(action, context)))
+        if r.first == nil { r.first = Date().timeIntervalSince(r.start) }
+        r.actions += 1
+        do { try await hands.perform(action, control: control) }
+        catch HandsError.interrupted { return after(control) }
+        catch { r.log.append("Failed: \(Self.caption(action, context)): \(error.localizedDescription)"); return .replan }
+
+        switch action {
+        case .type(let t, _, _): r.typed = t.contains(where: \.isNewline) ? "" : r.typed + t
+        case .key(let k) where KeyCombo(k)?.key == "return": r.typed = ""
+        case .open, .url: r.typed = ""
+        default: break
+        }
+        return after(control)
+    }
+
+    private func after(_ c: RunControl) -> Step {
+        switch c.state { case .running: return .next; case .paused: return .replan; case .stopped: return .stopped }
+    }
+
+    public static func caption(_ a: Action, _ c: GateContext) -> String {
+        let n = c.target.map { $0.label.isEmpty ? $0.role : Snapshot.clean($0.label, 40) } ?? "item"
+        switch a {
+        case .click(_, .right), .clickAt(_, _, .right): return "Right-click \(n)"
+        case .click, .clickAt: return "Click \(n)"
+        case .type(let t, _, _): return "Type “\(Snapshot.clean(t, 40))”"
+        case .key(let k): return "Press \(KeyCombo(k)?.pretty ?? k)"
+        case .scroll(let d, _, _): return "Scroll \(d.rawValue)"
+        case .open(let app): return "Open \(app)"
+        case .url(let u): return "Open \(Snapshot.clean(u, 50))"
+        case .menu(let p): return p.joined(separator: " > ")
+        case .volume(let v): return "Volume \(v)"
+        case .wait: return "Wait"
+        default: return ""
+        }
+    }
+}

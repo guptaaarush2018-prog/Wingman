@@ -1,0 +1,166 @@
+import Testing
+import Foundation
+@testable import WingmanCore
+
+@Suite struct ParseTests {
+    @Test func streamsObjectsAsTheyClose() {
+        var s = ActionStream()
+        do { let v = s.feed("```json\n[{\"a\":\"click\","); #expect(v == []) }
+        do { let v = s.feed("\"id\":4},{\"a\":\"type\",\"text\":\"a } \\\" {\""); #expect(v == ["{\"a\":\"click\",\"id\":4}"]) }
+        do { let v = s.feed("}]"); #expect(v == ["{\"a\":\"type\",\"text\":\"a } \\\" {\"}"]) }
+    }
+    @Test func parses() throws {
+        #expect(try Action.parse(#"{"a":"type","text":"hi","id":7,"enter":true}"#) == [.type(text: "hi", id: 7, clear: false), .key("return")])
+        #expect(try Action.parse(#"{"a":"menu","path":"File > New Folder"}"#) == [.menu(["File", "New Folder"])])
+        #expect(try Action.parse(#"{"a":"click","x":3,"y":4}"#) == [.clickAt(x: 3, y: 4, kind: .left)])
+        #expect(throws: ActionError.self) { try Action.parse(#"{"a":"rm"}"#) }
+        #expect(throws: ActionError.self) { try Action.parse(#"{"a":"click"}"#) }
+    }
+    @Test func keys() {
+        #expect(KeyCombo("Cmd+Shift+T")?.pretty == "Shift-Cmd-T")
+        #expect(KeyCombo("cmd++")?.key == "+")
+        #expect(KeyCombo("hyper+x") == nil)
+        #expect(KeyCombo("nope") == nil)
+    }
+    @Test func instant() {
+        let apps = ["safari": "Safari", "system settings": "System Settings", "notes": "Notes"]
+        func p(_ s: String, _ b: Bool = false) -> [Action]? { Instant.parse(s, apps: apps, browserInFront: b) }
+        #expect(p("Scroll down.") == [.scroll(.down, pages: 0.8, id: nil)])
+        #expect(p("please open Safari") == [.open(app: "Safari")])
+        #expect(p("open my settings") == [.open(app: "System Settings")])
+        #expect(p("go to example.com") == [.url("https://example.com")])
+        #expect(p("volume 40%") == [.volume("40")])
+        #expect(p("new tab", true) == [.key("cmd+t")])
+        #expect(p("new tab") == nil)
+        #expect(p("open notes and write a poem") == nil)
+        #expect(p("open the third email") == nil)
+    }
+    @Test func models() {
+        #expect(Model.pick("make a new note").0 == .sonnet)
+        #expect(Model.pick("compare these two laptops").0 == .opus)
+        #expect(Model.pick("opus: rename this").1 == "rename this")
+    }
+}
+
+@Suite struct WatchTests {
+    @Test func escTwice() {
+        var d = EscDetector()
+        do { let v = d.press(at: 1); #expect(!v) }; do { let v = d.press(at: 1.4); #expect(v) }
+        do { let v = d.press(at: 1.6); #expect(!v) }; do { let v = d.press(at: 3); #expect(!v) }; do { let v = d.press(at: 4); #expect(!v) }
+    }
+    @Test func bumpIsNotAHand() {
+        var m = MotionDetector()
+        do { let v = m.move(dx: 3, dy: 0, at: 1); #expect(!v) }; do { let v = m.move(dx: 3, dy: 0, at: 2); #expect(!v) }; do { let v = m.move(dx: 9, dy: 0, at: 3); #expect(!v) }
+        do { let v = m.move(dx: 8, dy: 0, at: 3.1); #expect(v) }
+    }
+}
+
+final class FakeHands: Hands, @unchecked Sendable {
+    var done: [Action] = []
+    var contexts: (Action) -> GateContext = { _ in GateContext(app: "TextEdit", bundleID: "com.apple.TextEdit", target: Element(id: 1, role: "button", label: "Bold")) }
+    var onPerform: (Action, RunControl) throws -> Void = { _, _ in }
+    func snapshot(image: Bool) async -> Snapshot { Snapshot(app: "TextEdit", bundleID: "com.apple.TextEdit", window: "Untitled", elements: []) }
+    func context(for action: Action, typed: String) async -> GateContext { var c = contexts(action); c.typed = typed; return c }
+    func perform(_ action: Action, control: RunControl) async throws { try onPerform(action, control); done.append(action) }
+}
+final class FakeBrain: Brain, @unchecked Sendable {
+    var replies: [String]; var asked: [String] = []; var models: [Model] = []; var interrupts = 0
+    init(_ r: [String]) { replies = r }
+    func ask(_ text: String, model: Model, pngBase64: String?) -> AsyncThrowingStream<String, Error> {
+        asked.append(text); models.append(model)
+        let r = replies.isEmpty ? #"{"a":"done"}"# : replies.removeFirst()
+        return AsyncThrowingStream { c in r.forEach { c.yield(String($0)) }; c.finish() }
+    }
+    func interrupt() { interrupts += 1 }
+}
+final class Log: @unchecked Sendable { var asks: [String] = []; var ended: [String] = [] }
+
+private func go(_ request: String, _ hands: FakeHands, _ brain: FakeBrain, control: RunControl = RunControl(),
+                yes: Bool = true, onAsk: @escaping () -> Void = {}) async -> Log {
+    let log = Log()
+    let r = Runner(hands: hands, brain: brain, apps: { ["notes": "Notes"] },
+                   confirm: { log.asks.append($0); onAsk(); return yes }, question: { _ in "blue" },
+                   emit: { e in
+                       switch e { case .stopped: log.ended.append("stopped"); case .finished(let t): log.ended.append("finished \(t ?? "")")
+                       case .failed(let t): log.ended.append("failed \(t)"); default: break } })
+    await r.run(request, control: control)
+    return log
+}
+private let send: (Action) -> GateContext = { _ in GateContext(app: "Mail", bundleID: "com.apple.mail", target: Element(id: 1, role: "button", label: "Send")) }
+
+@Suite struct RunnerTests {
+    @Test func instantSkipsClaude() async {
+        let h = FakeHands(), b = FakeBrain([])
+        _ = await go("open notes", h, b)
+        #expect(h.done == [.open(app: "Notes")]); #expect(b.asked.isEmpty)
+    }
+    @Test func runsBatchThenFinishes() async {
+        let h = FakeHands(), b = FakeBrain([#"{"a":"click","id":1}{"a":"type","text":"hi"}{"a":"done","text":"ok"}"#])
+        let l = await go("do the thing", h, b)
+        #expect(h.done.count == 2); #expect(l.ended == ["finished ok"])
+    }
+    @Test func sendingWaitsForYes() async {
+        let h = FakeHands(), b = FakeBrain([#"{"a":"click","id":1}{"a":"done"}"#]); h.contexts = send
+        let l = await go("mail it off", h, b)
+        #expect(l.asks.count == 1); #expect(h.done.count == 1)
+    }
+    @Test func noMeansNo() async {
+        let h = FakeHands(), b = FakeBrain([#"{"a":"click","id":1}{"a":"type","text":"x"}{"a":"done"}"#]); h.contexts = send
+        _ = await go("mail it off", h, b, yes: false)
+        #expect(h.done.isEmpty); #expect(b.asked.last!.contains("The owner said no"))
+    }
+    @Test func stopWhileAskingWinsOverYes() async {
+        let h = FakeHands(), b = FakeBrain([#"{"a":"click","id":1}{"a":"done"}"#]), c = RunControl(); h.contexts = send
+        let l = await go("mail it off", h, b, control: c, yes: true, onAsk: { c.stop() })
+        #expect(h.done.isEmpty); #expect(l.ended == ["stopped"])
+    }
+    @Test func yesOnlyCoversWhatWasShown() async {
+        let h = FakeHands(), b = FakeBrain([#"{"a":"click","id":1}{"a":"done"}"#]); var asked = false
+        h.contexts = { _ in GateContext(app: "Mail", bundleID: "com.apple.mail", target: Element(id: 1, role: "button", label: asked ? "Delete" : "Send")) }
+        _ = await go("mail it off", h, b, onAsk: { asked = true })
+        #expect(h.done.isEmpty)
+    }
+    @Test func stopEndsTheRunMidBatch() async {
+        let h = FakeHands(), b = FakeBrain([#"{"a":"click","id":1}{"a":"click","id":1}{"a":"done"}"#])
+        h.onPerform = { _, c in c.stop() }
+        let l = await go("do the thing", h, b)
+        #expect(h.done.count == 1); #expect(l.ended == ["stopped"])
+    }
+    @Test func pauseHoldsThenLooksAgain() async {
+        let h = FakeHands(), b = FakeBrain([#"{"a":"click","id":1}{"a":"click","id":1}{"a":"done"}"#, #"{"a":"done"}"#]), c = RunControl()
+        h.onPerform = { _, c in if h.done.isEmpty { c.pause() } }
+        async let l = go("do the thing", h, b, control: c)
+        try? await Task.sleep(for: .milliseconds(150))
+        #expect(h.done.count == 1); #expect(b.asked.count == 1)
+        c.resume()
+        #expect(await l.ended == ["finished "]); #expect(h.done.count == 1); #expect(b.asked.last!.contains("took over"))
+    }
+    @Test func stopWhilePausedEnds() async {
+        let h = FakeHands(), b = FakeBrain([#"{"a":"click","id":1}{"a":"click","id":1}"#]), c = RunControl()
+        h.onPerform = { _, c in c.pause() }
+        async let l = go("do the thing", h, b, control: c)
+        try? await Task.sleep(for: .milliseconds(100)); c.stop()
+        #expect(await l.ended == ["stopped"])
+    }
+    @Test func hardTaskMovesToOpus() async {
+        let h = FakeHands(), b = FakeBrain([#"{"a":"escalate"}"#])
+        _ = await go("do the thing", h, b)
+        #expect(b.models == [.sonnet, .opus])
+    }
+    @Test func failureIsReportedEvenAfterDone() async {
+        let h = FakeHands(), b = FakeBrain([#"{"a":"click","id":1}{"a":"done"}"#])
+        h.onPerform = { _, _ in throw HandsError.failed("gone") }
+        _ = await go("do the thing", h, b)
+        #expect(b.asked.count == 2); #expect(b.asked[1].contains("gone"))
+    }
+    @Test func endlessLoopStops() async {
+        let h = FakeHands(), b = FakeBrain(Array(repeating: #"{"a":"look"}"#, count: 50))
+        let l = await go("do the thing", h, b)
+        #expect(b.asked.count == 14); #expect(l.ended.first?.hasPrefix("failed") == true)
+    }
+    @Test func questionGoesBackWithAnswer() async {
+        let h = FakeHands(), b = FakeBrain([#"{"a":"ask","text":"Which?"}"#])
+        _ = await go("do the thing", h, b)
+        #expect(b.asked.last!.contains("OWNER: blue"))
+    }
+}
